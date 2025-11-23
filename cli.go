@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -100,6 +102,8 @@ func (s *Server) handleCommand(cmd string) {
 			return
 		}
 		s.handleGetFromReplica(parts[1], parts[2], parts[3])
+	case "RainStorm":
+		s.handleRainStorm(parts[1:])
 	default:
 		ConsolePrintf("Unknown command: %s\n", command)
 	}
@@ -225,4 +229,139 @@ func (s *Server) parseMultiAppend(args []string) (string, []string, []string) {
 		hyDFSfilename, vmNames, localFiles)
 
 	return hyDFSfilename, vmNames, localFiles
+}
+
+// handleRainStorm parses and handles RainStorm job submission command
+// Format: RainStorm <Nstages> <Ntasks_per_stage> <op1_exe> <op2_exe> ... <opNstages_exe> <hydfs_src_directory> <hydfs_dest_filename> <exactly_once> <autoscale_enabled> <INPUT_RATE> <LW> <HW>
+// Simplified: For now, each operation only has an exe path (no args)
+func (s *Server) handleRainStorm(args []string) {
+	// Minimum required: 2 (Nstages, Ntasks_per_stage) + Nstages (exe paths) + 7 (fixed args at end)
+	if len(args) < 9 {
+		ConsolePrintf("Invalid RainStorm command format. Expected: RainStorm <Nstages> <Ntasks_per_stage> <op1_exe> <op2_exe> ... <opNstages_exe> <hydfs_src_directory> <hydfs_dest_filename> <exactly_once> <autoscale_enabled> <INPUT_RATE> <LW> <HW>\n")
+		return
+	}
+
+	// Parse NStages and NTasksPerStage
+	nStages, err := strconv.Atoi(args[0])
+	if err != nil {
+		ConsolePrintf("Invalid NStages: %s\n", args[0])
+		return
+	}
+
+	nTasksPerStage, err := strconv.Atoi(args[1])
+	if err != nil {
+		ConsolePrintf("Invalid NTasksPerStage: %s\n", args[1])
+		return
+	}
+
+	// Parse fixed arguments from the end (last 7 arguments)
+	last7Args := args[len(args)-7:]
+	hydfsSrcDir := last7Args[0]
+	hydfsDestFile := last7Args[1]
+	exactlyOnceStr := last7Args[2]
+	autoscaleEnabledStr := last7Args[3]
+	inputRateStr := last7Args[4]
+	lwStr := last7Args[5]
+	hwStr := last7Args[6]
+
+	exactlyOnce, err := strconv.ParseBool(exactlyOnceStr)
+	if err != nil {
+		ConsolePrintf("Invalid exactly_once: %s (expected true/false)\n", exactlyOnceStr)
+		return
+	}
+
+	autoscaleEnabled, err := strconv.ParseBool(autoscaleEnabledStr)
+	if err != nil {
+		ConsolePrintf("Invalid autoscale_enabled: %s (expected true/false)\n", autoscaleEnabledStr)
+		return
+	}
+
+	inputRate, err := strconv.Atoi(inputRateStr)
+	if err != nil {
+		ConsolePrintf("Invalid INPUT_RATE: %s\n", inputRateStr)
+		return
+	}
+
+	lw, err := strconv.Atoi(lwStr)
+	if err != nil {
+		ConsolePrintf("Invalid LW: %s\n", lwStr)
+		return
+	}
+
+	hw, err := strconv.Atoi(hwStr)
+	if err != nil {
+		ConsolePrintf("Invalid HW: %s\n", hwStr)
+		return
+	}
+
+	// Parse operation executables (args between beginning and the last 7 args)
+	operationExes := args[2 : len(args)-7]
+
+	if len(operationExes) < nStages {
+		ConsolePrintf("Invalid RainStorm command: not enough operation executables. Expected %d, got %d\n", nStages, len(operationExes))
+		return
+	}
+
+	// Create StageOps - for now, each operation only has exe (no args)
+	stageOps := make([]StageOp, nStages)
+	for i := 0; i < nStages; i++ {
+		stageOps[i] = StageOp{
+			Exe:  operationExes[i],
+			Args: []string{}, // Empty args for now
+		}
+		LogInfo(true, "Parsed stage %d operation: exe=%s", i+1, operationExes[i])
+	}
+
+	// Create JobSpec
+	jobSpec := &JobSpec{
+		NStages:       nStages,
+		TasksPerStage: nTasksPerStage,
+		StageOps:      stageOps,
+		SourceDir:     hydfsSrcDir,
+		DestFile:      hydfsDestFile,
+		ExactlyOnce:   exactlyOnce,
+		Autoscale:     autoscaleEnabled,
+		InputRate:     inputRate,
+		LW:            lw,
+		HW:            hw,
+	}
+
+	LogInfo(true, "Parsed RainStorm job: NStages=%d, NTasksPerStage=%d, ExactlyOnce=%v, Autoscale=%v, InputRate=%d, LW=%d, HW=%d",
+		nStages, nTasksPerStage, exactlyOnce, autoscaleEnabled, inputRate, lw, hw)
+
+	// Submit job - if this node is leader, submit directly; else send RPC to introducer/leader
+	if s.IsIntroducer && s.Leader != nil {
+		err := s.Leader.SubmitJob(jobSpec)
+		if err != nil {
+			ConsolePrintf("Failed to submit job: %v\n", err)
+			LogError(true, "Failed to submit job: %v", err)
+		} else {
+			ConsolePrintf("Job submitted successfully\n")
+		}
+	} else {
+		err := s.sendSubmitJobToLeader(jobSpec)
+		if err != nil {
+			ConsolePrintf("Failed to submit job to leader: %v\n", err)
+			LogError(true, "Failed to submit job to leader: %v", err)
+		} else {
+			ConsolePrintf("Job submitted to leader successfully\n")
+		}
+	}
+}
+
+// sendSubmitJobToLeader sends job submission request to the leader (introducer)
+func (s *Server) sendSubmitJobToLeader(jobSpec *JobSpec) error {
+	LogInfo(true, "Sending job submission request to leader (introducer) at %s", s.IntroducerAddr)
+
+	resp, err := CallSubmitJob(s.IntroducerAddr, jobSpec, s)
+	if err != nil {
+		return fmt.Errorf("RPC call failed: %w", err)
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("leader returned error: %s", resp.Message)
+	}
+
+	LogInfo(true, "Job submitted to leader successfully. JobID: %s", resp.JobID)
+	return nil
 }
