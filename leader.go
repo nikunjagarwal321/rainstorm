@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"time"
 )
@@ -308,8 +309,16 @@ func (l *Leader) SendTopologyToNodes() error {
 
 	// Step 2: Send topology to each node and collect responses
 	var errors []error
+	// Get SourceDir and InputRate from JobSpec
+	sourceDir := ""
+	inputRate := 0
+	if l.JobSpec != nil {
+		sourceDir = l.JobSpec.SourceDir
+		inputRate = l.JobSpec.InputRate
+	}
+
 	for nodeAddr := range nodeSet {
-		resp, err := CallInitializeTasks(nodeAddr, topology.JobID, topology, assignments, l.server)
+		resp, err := CallInitializeTasks(nodeAddr, topology.JobID, topology, assignments, sourceDir, inputRate, l.server)
 		if err != nil {
 			LogError(true, "Leader: Failed to send topology to node %s: %v", nodeAddr, err)
 			errors = append(errors, fmt.Errorf("node %s: %w", nodeAddr, err))
@@ -358,8 +367,11 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 	}
 
 	// Pass 1: Set NodeID and Port for all tasks (per-node port counter)
-	portBase := 6000                         // Base port for task communication
+	portBase := 7000                         // Base port for task communication
 	nodePortCounters := make(map[string]int) // Per-node port counter
+
+	// TODO: remove this logic
+	portIndex := 0
 
 	for taskID, task := range topology.Tasks {
 		if nodeAddr, exists := assignments[taskID]; exists {
@@ -369,7 +381,10 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 			}
 
 			task.NodeID = nodeAddr
-			task.Port = portBase + nodePortCounters[nodeAddr]
+			// TODO : uncomment this
+			// task.Port = portBase + nodePortCounters[nodeAddr]
+			task.Port = portBase + portIndex
+			portIndex++
 			nodePortCounters[nodeAddr]++
 			LogInfo(true, "Leader: Set task %s NodeID=%s, Port=%d", taskID, nodeAddr, task.Port)
 		}
@@ -382,7 +397,13 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 			if upstreamNodeAddr, exists := assignments[upstreamTaskID]; exists {
 				// Find the port for the upstream task (already set in Pass 1)
 				if upstreamTask, exists := topology.Tasks[upstreamTaskID]; exists {
-					nodePort := fmt.Sprintf("%s:%d", upstreamNodeAddr, upstreamTask.Port)
+					// Extract host/IP from node address (nodeAddr might be "host:port", we only need host)
+					host, _, err := net.SplitHostPort(upstreamNodeAddr)
+					if err != nil {
+						// If SplitHostPort fails, assume the address is just a hostname/IP
+						host = upstreamNodeAddr
+					}
+					nodePort := fmt.Sprintf("%s:%d", host, upstreamTask.Port)
 					task.InputTasks[upstreamTaskID] = nodePort
 					LogInfo(true, "Leader: Set InputTask for task %s <- %s at %s", taskID, upstreamTaskID, nodePort)
 				}
@@ -394,7 +415,13 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 			if downstreamNodeAddr, exists := assignments[downstreamTaskID]; exists {
 				// Find the port for the downstream task (already set in Pass 1)
 				if downstreamTask, exists := topology.Tasks[downstreamTaskID]; exists {
-					nodePort := fmt.Sprintf("%s:%d", downstreamNodeAddr, downstreamTask.Port)
+					// Extract host/IP from node address (nodeAddr might be "host:port", we only need host)
+					host, _, err := net.SplitHostPort(downstreamNodeAddr)
+					if err != nil {
+						// If SplitHostPort fails, assume the address is just a hostname/IP
+						host = downstreamNodeAddr
+					}
+					nodePort := fmt.Sprintf("%s:%d", host, downstreamTask.Port)
 					task.OutputTargets[downstreamTaskID] = nodePort
 					LogInfo(true, "Leader: Set OutputTarget for task %s -> %s at %s", taskID, downstreamTaskID, nodePort)
 				}

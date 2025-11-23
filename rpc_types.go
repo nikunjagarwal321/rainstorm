@@ -117,6 +117,8 @@ type InitializeTasksRequest struct {
 	JobID       string            `json:"job_id"`
 	Topology    *Topology         `json:"topology"`
 	Assignments map[string]string `json:"assignments"` // task ID -> node address
+	SourceDir   string            `json:"source_dir"`   // HyDFS source directory (from JobSpec)
+	InputRate   int               `json:"input_rate"`   // Tuples per second (from JobSpec)
 }
 
 type InitializeTasksResponse struct {

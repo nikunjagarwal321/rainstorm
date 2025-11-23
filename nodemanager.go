@@ -53,7 +53,7 @@ func NewNodeManager(nodeID string, server *Server) *NodeManager {
 }
 
 // InitializeTasks initializes tasks on this node based on topology and assignments (RPC entry point)
-func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[string]string) error {
+func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[string]string, sourceDir string, inputRate int) error {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
@@ -70,7 +70,7 @@ func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[strin
 
 			// Initialize this task (create directories, WAL, checkpoint, start process)
 			// Full task context is saved to config file, not stored in NodeManager
-			taskInfo, err := nm.initializeTask(task)
+			taskInfo, err := nm.initializeTask(task, sourceDir, inputRate)
 			if err != nil {
 				return fmt.Errorf("failed to initialize task %s: %w", taskID, err)
 			}
@@ -91,16 +91,23 @@ func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[strin
 // 4. Restore from checkpoint, if exists
 // 5. Start to listen on the given port (as separate process)
 // Returns TaskInfo with minimal management info (PID, Port, etc.)
-func (nm *NodeManager) initializeTask(task *Task) (*TaskInfo, error) {
+func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate int) (*TaskInfo, error) {
 	// Step 1: Create task directory/context
 	taskDir := nm.getTaskDirectory(task.TaskID)
-	if err := os.MkdirAll(taskDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create task directory %s: %w", taskDir, err)
+
+	// Convert to absolute path to ensure consistency
+	absTaskDir, err := filepath.Abs(taskDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get absolute path for task directory: %w", err)
 	}
-	LogInfo(true, "NodeManager: Created task directory: %s", taskDir)
+
+	if err := os.MkdirAll(absTaskDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create task directory %s: %w", absTaskDir, err)
+	}
+	LogInfo(true, "NodeManager: Created task directory: %s", absTaskDir)
 
 	// Step 2: Allocate state directory
-	stateDir := filepath.Join(taskDir, "state")
+	stateDir := filepath.Join(absTaskDir, "state")
 	if err := os.MkdirAll(stateDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create state directory %s: %w", stateDir, err)
 	}
@@ -108,7 +115,7 @@ func (nm *NodeManager) initializeTask(task *Task) (*TaskInfo, error) {
 
 	// Step 3: Allocate WAL file (if exactly-once)
 	if task.ExactlyOnce {
-		walPath := filepath.Join(taskDir, "wal.log")
+		walPath := filepath.Join(absTaskDir, "wal.log")
 		walFile, err := os.OpenFile(walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create WAL file %s: %w", walPath, err)
@@ -129,7 +136,7 @@ func (nm *NodeManager) initializeTask(task *Task) (*TaskInfo, error) {
 	}
 
 	// Step 5: Start to listen on the given port (as separate process)
-	process, pid, err := nm.startTaskListener(task)
+	process, pid, err := nm.startTaskListener(task, sourceDir, inputRate)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start listener process on port %d: %w", task.Port, err)
 	}
@@ -140,7 +147,7 @@ func (nm *NodeManager) initializeTask(task *Task) (*TaskInfo, error) {
 		PID:     pid,
 		Port:    task.Port,
 		Process: process,
-		TaskDir: taskDir,
+		TaskDir: absTaskDir,
 	}
 
 	LogInfo(true, "NodeManager: Task %s listener started as process PID=%d on port %d", task.TaskID, pid, task.Port)
@@ -149,7 +156,7 @@ func (nm *NodeManager) initializeTask(task *Task) (*TaskInfo, error) {
 }
 
 // startTaskListener creates a separate process to listen on the task's port
-func (nm *NodeManager) startTaskListener(task *Task) (*os.Process, int, error) {
+func (nm *NodeManager) startTaskListener(task *Task, sourceDir string, inputRate int) (*os.Process, int, error) {
 	// Get the current executable path
 	execPath, err := os.Executable()
 	if err != nil {
@@ -158,19 +165,26 @@ func (nm *NodeManager) startTaskListener(task *Task) (*os.Process, int, error) {
 
 	taskDir := nm.getTaskDirectory(task.TaskID)
 
+	// Convert to absolute path to avoid issues with relative paths in child process
+	absTaskDir, err := filepath.Abs(taskDir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get absolute path for task directory: %w", err)
+	}
+
 	// Save task context to a file so the child process can load it
-	taskConfigPath := filepath.Join(taskDir, "task_config.json")
-	err = nm.saveTaskConfig(task, taskConfigPath)
+	taskConfigPath := filepath.Join(absTaskDir, "task_config.json")
+	err = nm.saveTaskConfig(task, taskConfigPath, sourceDir, inputRate)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to save task config: %w", err)
 	}
 
 	// Build command to start task listener process
 	// Format: ./rainstorm task-listener <taskConfigPath>
+	// Use absolute path for config file to ensure it can be found
 	cmd := exec.Command(execPath, "task-listener", taskConfigPath)
 
 	// Set up process attributes
-	cmd.Dir = taskDir
+	cmd.Dir = absTaskDir
 	cmd.Stdout = os.Stdout // TODO: Redirect to task log file
 	cmd.Stderr = os.Stderr // TODO: Redirect to task log file
 
@@ -200,11 +214,31 @@ type TaskConfig struct {
 	ExactlyOnce   bool              `json:"exactly_once"`
 	AutoscaleMode bool              `json:"autoscale_mode"`
 	TaskDir       string            `json:"task_dir"`
+	SourceDir     string            `json:"source_dir"` // HyDFS source directory (for stage 0)
+	InputRate     int               `json:"input_rate"` // Tuples per second (for rate limiting)
 }
 
 // saveTaskConfig saves task configuration to a JSON file
-func (nm *NodeManager) saveTaskConfig(task *Task, configPath string) error {
-	taskDir := nm.getTaskDirectory(task.TaskID)
+func (nm *NodeManager) saveTaskConfig(task *Task, configPath string, sourceDir string, inputRate int) error {
+	// Extract taskDir from configPath (parent directory)
+	taskDir := filepath.Dir(configPath)
+
+	// Convert SourceDir to absolute path if it's relative
+	// This ensures the child process can find it regardless of its working directory
+	absSourceDir := sourceDir
+	if sourceDir != "" {
+		// If it's a relative path, make it absolute
+		if !filepath.IsAbs(sourceDir) {
+			// Try to resolve relative to the server's working directory or current directory
+			var err error
+			absSourceDir, err = filepath.Abs(sourceDir)
+			if err != nil {
+				// If absolute conversion fails, log warning but keep original
+				LogError(true, "NodeManager: Failed to convert SourceDir to absolute path: %v, using original: %s", err, sourceDir)
+				absSourceDir = sourceDir
+			}
+		}
+	}
 
 	config := TaskConfig{
 		TaskID:        task.TaskID,
@@ -217,6 +251,8 @@ func (nm *NodeManager) saveTaskConfig(task *Task, configPath string) error {
 		ExactlyOnce:   task.ExactlyOnce,
 		AutoscaleMode: task.AutoscaleMode,
 		TaskDir:       taskDir,
+		SourceDir:     absSourceDir,
+		InputRate:     inputRate,
 	}
 
 	// Copy maps
@@ -249,7 +285,7 @@ func (nm *NodeManager) getTaskDirectory(taskID string) string {
 	baseDir := nm.server.LocalDirectory
 	if baseDir == "" {
 		// Fallback if LocalDirectory not set
-		baseDir = "../localdirectory"
+		baseDir = "./localdirectory"
 	}
 	return filepath.Join(baseDir, "tasks", taskID)
 }

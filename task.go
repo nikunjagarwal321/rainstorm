@@ -31,20 +31,20 @@ type ProcessFunc func(*Tuple) ([]*Tuple, error)
 
 // Task represents a single task in the streaming topology
 type Task struct {
-	TaskID        string            // Unique task identifier
-	Stage         int               // Stage number this task belongs to
-	NodeID        string            // Node hosting this task
-	Port          int               // Port to listen for incoming tuples
-	InputTasks    map[string]string // Upstream taskID -> "Node:Port" (for ACKs)
-	OutputTargets map[string]string // Downstream taskID -> "Node:Port"
-	InFlight      map[string]*Tuple // Map of tuple ID to tuple for exactly-once tracking
-	ProcessFunc   ProcessFunc       // Function to process tuples
-	HydfsLogPath  string            // Path to HyDFS log file
-	ExactlyOnce   bool              // Enable exactly-once semantics
-	AutoscaleMode bool              // Enable autoscaling for this task
-	Process       *os.Process       // Process running the task listener
-	PID           int               // Process ID of the task listener
-	Mutex         sync.Mutex        // Mutex for thread-safe access
+	TaskID        string            `json:"task_id"`        // Unique task identifier
+	Stage         int               `json:"stage"`          // Stage number this task belongs to
+	NodeID        string            `json:"node_id"`        // Node hosting this task
+	Port          int               `json:"port"`           // Port to listen for incoming tuples
+	InputTasks    map[string]string `json:"input_tasks"`    // Upstream taskID -> "Node:Port" (for ACKs)
+	OutputTargets map[string]string `json:"output_targets"` // Downstream taskID -> "Node:Port"
+	InFlight      map[string]*Tuple `json:"-"`              // Map of tuple ID to tuple for exactly-once tracking (not serialized)
+	ProcessFunc   ProcessFunc       `json:"-"`              // Function to process tuples (not serialized)
+	HydfsLogPath  string            `json:"hydfs_log_path"` // Path to HyDFS log file
+	ExactlyOnce   bool              `json:"exactly_once"`   // Enable exactly-once semantics
+	AutoscaleMode bool              `json:"autoscale_mode"` // Enable autoscaling for this task
+	Process       *os.Process       `json:"-"`              // Process running the task listener (not serialized)
+	PID           int               `json:"-"`              // Process ID of the task listener (not serialized)
+	Mutex         sync.Mutex        `json:"-"`              // Mutex for thread-safe access (not serialized)
 }
 
 // NewTask creates a new task instance

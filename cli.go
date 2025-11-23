@@ -362,6 +362,5 @@ func (s *Server) sendSubmitJobToLeader(jobSpec *JobSpec) error {
 		return fmt.Errorf("leader returned error: %s", resp.Message)
 	}
 
-	LogInfo(true, "Job submitted to leader successfully. JobID: %s", resp.JobID)
 	return nil
 }

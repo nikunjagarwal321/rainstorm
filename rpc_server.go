@@ -205,7 +205,7 @@ func (s *Server) StartRPCServer() error {
 	// go s.monitorBandwidth()
 	go s.startCLI(cmdChan)
 	go s.StartHyDFSGRPCServer()
-	go s.garbageCollectorProcess(garbageCollectorInterval)
+	// go s.garbageCollectorProcess(garbageCollectorInterval)
 	go s.mergeMetadataProcess(mergeInterval)
 
 	// main loop processes commands
@@ -534,7 +534,7 @@ func (ds *DistributedSystemService) InitializeTasks(req *InitializeTasksRequest,
 
 	LogInfo(true, "Received InitializeTasks request for job %s", req.JobID)
 
-	err := ds.server.NodeManager.InitializeTasks(req.Topology, req.Assignments)
+	err := ds.server.NodeManager.InitializeTasks(req.Topology, req.Assignments, req.SourceDir, req.InputRate)
 	if err != nil {
 		resp.Success = false
 		resp.Message = fmt.Sprintf("Failed to initialize tasks: %v", err)
