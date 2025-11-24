@@ -397,16 +397,6 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		rpcErr = service.InitializeTasks(&req, &resp)
 		result = resp
 
-	case "StartStreaming":
-		var req StartStreamingRequest
-		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
-			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
-			return
-		}
-		var resp StartStreamingResponse
-		rpcErr = service.StartStreaming(&req, &resp)
-		result = resp
-
 	case "SubmitJob":
 		var req SubmitJobRequest
 		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
@@ -544,29 +534,6 @@ func (ds *DistributedSystemService) InitializeTasks(req *InitializeTasksRequest,
 	resp.Success = true
 	resp.Message = "Tasks initialized successfully"
 	LogInfo(true, "Successfully initialized tasks for job %s (readiness acknowledged via successful response)", req.JobID)
-	return nil
-}
-
-// StartStreaming handles RPC call to start streaming
-func (ds *DistributedSystemService) StartStreaming(req *StartStreamingRequest, resp *StartStreamingResponse) error {
-	if ds.server == nil || ds.server.NodeManager == nil {
-		resp.Success = false
-		resp.Message = "Server or NodeManager is nil"
-		return nil
-	}
-
-	LogInfo(true, "Received StartStreaming request for job %s", req.JobID)
-
-	err := ds.server.NodeManager.StartStreaming()
-	if err != nil {
-		resp.Success = false
-		resp.Message = fmt.Sprintf("Failed to start streaming: %v", err)
-		return nil
-	}
-
-	resp.Success = true
-	resp.Message = "Streaming started successfully"
-	LogInfo(true, "Started streaming for job %s", req.JobID)
 	return nil
 }
 

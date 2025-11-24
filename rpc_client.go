@@ -211,16 +211,6 @@ func CallInitializeTasks(address string, jobID string, topology *Topology, assig
 	return &resp, err
 }
 
-// CallStartStreaming makes an RPC call to start streaming on a remote node
-func CallStartStreaming(address string, jobID string, server *Server) (*StartStreamingResponse, error) {
-	req := &StartStreamingRequest{
-		JobID: jobID,
-	}
-	var resp StartStreamingResponse
-	err := makeRPCCall(address, "StartStreaming", req, &resp, server)
-	return &resp, err
-}
-
 // CallSubmitJob makes an RPC call to submit a job to the leader
 func CallSubmitJob(address string, jobSpec *JobSpec, server *Server) (*SubmitJobResponse, error) {
 	req := &SubmitJobRequest{

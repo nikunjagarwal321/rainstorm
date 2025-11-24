@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -21,6 +24,7 @@ type JobSpec struct {
 	StageOps      []StageOp // One operation per stage
 	SourceDir     string    // HyDFS source directory
 	DestFile      string    // HyDFS output file
+	SourceAddress string    // Leader address (source of data streaming)
 	ExactlyOnce   bool      // Enable exactly-once semantics
 	Autoscale     bool      // Enable autoscaling
 	InputRate     int       // Tuples per second
@@ -167,14 +171,12 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 	// Get timestamp for unique task IDs
 	timestamp := time.Now().Unix()
 
-	// Create tasks for each stage
-	// Stage 0 is the source stage (reads from files, no processing)
+	// Create tasks for processing stages (stages 1 to NStages)
 	// Stages 1 to NStages are processing stages (use StageOps)
-	// Total stages = NStages + 1
 	taskIDCounter := 0
-	totalStages := job.NStages + 1 // Stage 0 (source) + NStages processing stages
+	totalStages := job.NStages // Only processing stages (no stage 0)
 
-	for stage := 0; stage < totalStages; stage++ {
+	for stage := 1; stage <= totalStages; stage++ {
 		topology.Stages = append(topology.Stages, stage)
 
 		// Create TasksPerStage tasks for this stage
@@ -190,7 +192,16 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 			task.AutoscaleMode = job.Autoscale
 
 			// Set up input/output connections
-			if stage > 0 {
+			// Stage 1 tasks receive data from leader (SourceAddress)
+			// Stages 2+ connect to previous stage tasks
+			if stage == 1 {
+				// Stage 1 tasks receive data from leader (SourceAddress)
+				// Use a special key "leader" to identify the source
+				if job.SourceAddress != "" {
+					task.AddInputTask("leader", job.SourceAddress)
+					LogInfo(true, "Leader: Set stage 1 task %s InputTask from leader at %s", taskID, job.SourceAddress)
+				}
+			} else if stage > 1 {
 				// Connect to all tasks in previous stage (InputTasks)
 				// Will be filled in with actual node:port after assignments are computed
 				for prevTaskIdx := 0; prevTaskIdx < job.TasksPerStage; prevTaskIdx++ {
@@ -200,7 +211,7 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 			}
 
 			// Set up OutputTargets for downstream tasks
-			if stage < totalStages-1 {
+			if stage < totalStages {
 				// Connect to all tasks in next stage
 				for nextTaskIdx := 0; nextTaskIdx < job.TasksPerStage; nextTaskIdx++ {
 					nextTaskID := fmt.Sprintf("task-%d-%d-%d", stage+1, nextTaskIdx, timestamp)
@@ -214,7 +225,7 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 		}
 	}
 
-	LogInfo(true, "Leader: Created topology with %d tasks across %d stages (stage 0 = source, stages 1-%d = processing)", len(topology.Tasks), totalStages, job.NStages)
+	LogInfo(true, "Leader: Created topology with %d tasks across %d processing stages (stages 1-%d). Leader will stream data directly to stage 1 tasks.", len(topology.Tasks), totalStages, job.NStages)
 	return topology, nil
 }
 
@@ -416,48 +427,147 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 	return assignments, nil
 }
 
-// StartStreaming issues START_STREAMING command to all nodes
+// Leader starts streaming and acts as a source as well
 func (l *Leader) StartStreaming() error {
+
+	// Start source task to stream data to stage 1 tasks
 	l.mu.RLock()
 	topology := l.Topology
-	assignments := l.Assignments
+	job := l.JobSpec
 	l.mu.RUnlock()
 
-	if topology == nil {
-		return fmt.Errorf("no topology to start streaming")
+	if job != nil {
+		go l.startSourceTask(job, topology)
 	}
 
-	LogInfo(true, "Leader: Issuing START_STREAMING to all nodes")
-
-	// Get all unique nodes that have tasks assigned
-	nodeSet := make(map[string]bool)
-	for _, nodeAddr := range assignments {
-		nodeSet[nodeAddr] = true
-	}
-
-	// Send START_STREAMING to each node
-	var errors []error
-	for nodeAddr := range nodeSet {
-		resp, err := CallStartStreaming(nodeAddr, topology.JobID, l.server)
-		if err != nil {
-			LogError(true, "Leader: Failed to start streaming on node %s: %v", nodeAddr, err)
-			errors = append(errors, fmt.Errorf("node %s: %w", nodeAddr, err))
-			continue
-		}
-
-		if !resp.Success {
-			LogError(true, "Leader: Node %s failed to start streaming: %s", nodeAddr, resp.Message)
-			errors = append(errors, fmt.Errorf("node %s: %s", nodeAddr, resp.Message))
-			continue
-		}
-
-		LogInfo(true, "Leader: Node %s started streaming successfully", nodeAddr)
-	}
-
-	if len(errors) > 0 {
-		return fmt.Errorf("failed to start streaming on %d nodes: %v", len(errors), errors)
-	}
-
-	LogInfo(true, "Leader: All nodes started streaming successfully")
 	return nil
+}
+
+// startSourceTask reads from source directory and streams tuples to stage 1 tasks
+func (l *Leader) startSourceTask(job *JobSpec, topology *Topology) {
+	LogInfo(true, "Leader: Starting source task - reading from %s", job.SourceDir)
+
+	if job.SourceDir == "" {
+		LogError(true, "Leader: SourceDir is empty, cannot read files")
+		return
+	}
+
+	// Check if source directory exists (only once)
+	fileInfo, err := os.Stat(job.SourceDir)
+	if err != nil {
+		LogError(true, "Leader: SourceDir does not exist: %s, error: %v", job.SourceDir, err)
+		return
+	}
+
+	// Get all stage 1 tasks from topology
+	stage1Tasks := make([]*Task, 0)
+	for _, task := range topology.Tasks {
+		if task.Stage == 1 {
+			stage1Tasks = append(stage1Tasks, task)
+		}
+	}
+
+	if len(stage1Tasks) == 0 {
+		LogError(true, "Leader: No stage 1 tasks found in topology")
+		return
+	}
+
+	LogInfo(true, "Leader: Found %d stage 1 tasks to stream to", len(stage1Tasks))
+
+	// Calculate rate limiting delay if InputRate is specified
+	var delay time.Duration
+	if job.InputRate > 0 {
+		delay = time.Second / time.Duration(job.InputRate)
+	}
+
+	// If it's a file, read it directly; if it's a directory, read all files in it
+	if !fileInfo.IsDir() {
+		// It's a single file, read it directly
+		LogInfo(true, "Leader: SourceDir is a file, reading directly: %s", job.SourceDir)
+		fileName := filepath.Base(job.SourceDir)
+		l.readFileAndEmitTuples(job.SourceDir, fileName, delay, stage1Tasks)
+		return
+	}
+
+	// Read all files from source directory
+	files, err := os.ReadDir(job.SourceDir)
+	if err != nil {
+		LogError(true, "Leader: Failed to read source directory %s: %v", job.SourceDir, err)
+		return
+	}
+
+	// Process each file
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		}
+
+		filePath := filepath.Join(job.SourceDir, file.Name())
+		l.readFileAndEmitTuples(filePath, file.Name(), delay, stage1Tasks)
+	}
+
+	LogInfo(true, "Leader: Finished reading all files from source directory")
+}
+
+// readFileAndEmitTuples reads a file and emits tuples for each line, routing to stage 1 tasks
+func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay time.Duration, stage1Tasks []*Task) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		LogError(true, "Leader: Failed to open file %s: %v", filePath, err)
+		return
+	}
+	defer file.Close()
+
+	// Read file line by line
+	scanner := bufio.NewScanner(file)
+	lineNumber := 0
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		lineNumber++
+
+		// Create tuple with format: key = "filename:linenumber", value = line
+		key := fmt.Sprintf("%s:%d", fileName, lineNumber)
+		tuple := &Tuple{
+			ID:        fmt.Sprintf("leader-%s-%d", fileName, lineNumber),
+			Key:       key,
+			Value:     line,
+			Timestamp: time.Now(),
+			BatchID:   fileName, // Use filename as batch ID
+			SenderID:  "leader",
+		}
+
+		// Route tuple to stage 1 task based on key hashing
+		selectedTask := selectTaskByKey(key, stage1Tasks)
+		if selectedTask == nil {
+			LogError(true, "Leader: Failed to select stage 1 task for tuple key=%s", key)
+			continue
+		}
+
+		// Set target task ID
+		tuple.TaskID = selectedTask.TaskID
+
+		// Send tuple to selected stage 1 task
+		_, err := SendTuple(selectedTask.Address, tuple)
+		if err != nil {
+			LogError(true, "Leader: Failed to send tuple ID=%s (key=%s) to stage 1 task %s at %s: %v",
+				tuple.ID, key, selectedTask.TaskID, selectedTask.Address, err)
+			continue
+		}
+
+		LogInfo(true, "Leader: Sent tuple ID=%s (key=%s) to stage 1 task %s at %s",
+			tuple.ID, key, selectedTask.TaskID, selectedTask.Address)
+
+		// Rate limiting: sleep if InputRate is specified
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		LogError(true, "Leader: Error reading file %s: %v", filePath, err)
+		return
+	}
+
+	LogInfo(true, "Leader: Read %d lines from file %s", lineNumber, fileName)
 }

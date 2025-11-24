@@ -4,14 +4,15 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
-	"time"
 )
 
 // TaskMetrics represents metrics for a task
@@ -110,28 +111,13 @@ func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[strin
 }
 
 // initializeTask performs per-task initialization:
-// 1. Get StageOp for the task's stage (skip for stage 0, which is source)
-// 2. Start command process (executable from StageOp) - only for processing stages
+// Initialize a task by starting its command process
+// All tasks are processing stages (stages 1 to NStages)
+// Leader streams data directly to stage 1 tasks
 // Returns TaskInfo with task reference and process info
 func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate int) (*TaskInfo, error) {
-	// Stage 0 is the source stage - it doesn't need a command process
-	// It will read from source directory when StartStreaming is called
-	if task.Stage == 0 {
-		// Create TaskInfo without a process for source tasks
-		taskInfo := &TaskInfo{
-			TaskID:  task.TaskID,
-			Task:    task,
-			PID:     0, // No process for source tasks
-			Process: nil,
-			TaskDir: "",
-			Stdin:   nil, // Source tasks don't read from stdin
-			Stdout:  nil, // Source tasks write directly to downstream
-		}
-		LogInfo(true, "NodeManager: Task %s is a source task (stage 0) - will read from source directory", task.TaskID)
-		return taskInfo, nil
-	}
-
-	// For processing stages (1, 2, ..., NStages), get StageOp
+	// All tasks are processing stages (stages 1 to NStages)
+	// Get StageOp for the task's stage
 	// StageOps[0] maps to stage 1, StageOps[1] maps to stage 2, etc.
 	var stageOp *StageOp
 	if nm.currentJobSpec != nil {
@@ -163,12 +149,10 @@ func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate in
 	}
 
 	// Start goroutine to read stdout and forward tuples (only for processing stages)
-	// Source tasks (stage 0) don't have a process, they read from files directly
-	if task.Stage > 0 {
-		go nm.readTaskOutput(task, taskInfo)
-	}
+	// Start reading output from the command process
+	go nm.readTaskOutput(task, taskInfo)
 
-	LogInfo(true, "NodeManager: Task %s command process started PID=%d (exe: %s)", task.TaskID, pid, stageOp.Exe)
+	LogInfo(true, "NodeManager: Task %s command process started PID=%d (stage: %d, exe: %s, args: %v)", task.TaskID, pid, task.Stage, stageOp.Exe, stageOp.Args)
 
 	return taskInfo, nil
 }
@@ -430,11 +414,11 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 	}
 }
 
-// forwardTupleToDownstream forwards a tuple to all downstream tasks using SendTuple
+// forwardTupleToDownstream forwards a tuple to a downstream task based on key hashing
 // If this is the final stage, it writes the tuple to the output file instead
 func (nm *NodeManager) forwardTupleToDownstream(task *Task, tuple *Tuple) {
 	// Check if this is the final stage (last processing stage)
-	// Stages are: 0 (source), 1, 2, ..., NStages (processing stages)
+	// Stages are: 1, 2, ..., NStages (processing stages)
 	// Final stage = NStages
 	if nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages {
 		// This is the final stage - write to output file
@@ -448,31 +432,83 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, tuple *Tuple) {
 		return
 	}
 
-	// Forward to each downstream task
-	for downstreamTaskID, downstreamAddr := range task.OutputTargets {
-		// Create a copy of the tuple for this downstream task
-		// Set the target task ID for routing
-		forwardTuple := Tuple{
-			ID:        tuple.ID,
-			Key:       tuple.Key,
-			Value:     tuple.Value,
-			Timestamp: tuple.Timestamp,
-			BatchID:   tuple.BatchID,
-			SenderID:  tuple.SenderID,
-			TaskID:    downstreamTaskID, // Set target task ID for routing
-		}
-
-		// Send tuple to downstream task via Rainstorm TCP RPC
-		_, err := SendTuple(downstreamAddr, &forwardTuple)
-		if err != nil {
-			LogError(true, "NodeManager: Task %s: Failed to forward tuple ID=%s to downstream task %s at %s: %v",
-				task.TaskID, tuple.ID, downstreamTaskID, downstreamAddr, err)
-			continue
-		}
-
-		LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s to downstream task %s at %s",
-			task.TaskID, tuple.ID, downstreamTaskID, downstreamAddr)
+	// Select downstream task based on key hashing
+	selectedTaskID, selectedAddr := nm.selectDownstreamTask(task, tuple.Key)
+	if selectedTaskID == "" || selectedAddr == "" {
+		LogError(true, "NodeManager: Task %s: Failed to select downstream task for tuple ID=%s (key=%s)",
+			task.TaskID, tuple.ID, tuple.Key)
+		return
 	}
+
+	// Create the tuple for the selected downstream task
+	forwardTuple := Tuple{
+		ID:        tuple.ID,
+		Key:       tuple.Key,
+		Value:     tuple.Value,
+		Timestamp: tuple.Timestamp,
+		BatchID:   tuple.BatchID,
+		SenderID:  tuple.SenderID,
+		TaskID:    selectedTaskID, // Set target task ID for routing
+	}
+
+	// Send tuple to the selected downstream task via Rainstorm TCP RPC
+	_, err := SendTuple(selectedAddr, &forwardTuple)
+	if err != nil {
+		LogError(true, "NodeManager: Task %s: Failed to forward tuple ID=%s (key=%s) to downstream task %s at %s: %v",
+			task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr, err)
+		return
+	}
+
+	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
+		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)
+}
+
+// selectDownstreamTask selects a downstream task based on key hashing
+// Returns the selected task ID and address, or empty strings if no downstream tasks exist
+func (nm *NodeManager) selectDownstreamTask(task *Task, key string) (string, string) {
+	if len(task.OutputTargets) == 0 {
+		return "", ""
+	}
+
+	// Convert OutputTargets map to a sorted list for deterministic routing
+	downstreamTaskIDs := make([]string, 0, len(task.OutputTargets))
+	for taskID := range task.OutputTargets {
+		downstreamTaskIDs = append(downstreamTaskIDs, taskID)
+	}
+	sort.Strings(downstreamTaskIDs) // Sort for deterministic ordering
+
+	// Hash the key and select downstream task using modulo
+	hash := hashKey(key)
+	selectedIndex := int(hash) % len(downstreamTaskIDs)
+	selectedTaskID := downstreamTaskIDs[selectedIndex]
+	selectedAddr := task.OutputTargets[selectedTaskID]
+
+	return selectedTaskID, selectedAddr
+}
+
+// selectTaskByKey selects a task from a list of tasks based on key hashing
+// This is a shared function used by both leader and nodemanager for routing
+func selectTaskByKey(key string, tasks []*Task) *Task {
+	if len(tasks) == 0 {
+		return nil
+	}
+
+	// Sort tasks by TaskID for deterministic routing
+	sort.Slice(tasks, func(i, j int) bool {
+		return tasks[i].TaskID < tasks[j].TaskID
+	})
+
+	// Hash the key and select task using modulo
+	hash := hashKey(key)
+	selectedIndex := int(hash) % len(tasks)
+	return tasks[selectedIndex]
+}
+
+// hashKey hashes a key string to a uint32 value for routing
+func hashKey(key string) uint32 {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return h.Sum32()
 }
 
 // writeTupleToOutputFile writes a tuple to the output file
@@ -532,8 +568,7 @@ func (nm *NodeManager) GetAllTaskInfos() map[string]*TaskInfo {
 	return result
 }
 
-// StartStreaming starts all tasks on this node
-// For source tasks (stage 0), it starts reading from source directory and sending tuples
+// StartStreaming starts all tasks. Leader will stream data directly to stage 1 tasks.
 func (nm *NodeManager) StartStreaming() error {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
@@ -551,126 +586,10 @@ func (nm *NodeManager) StartStreaming() error {
 			return fmt.Errorf("task %s has nil Task reference", taskID)
 		}
 
-		// If this is a source task (stage 0), start reading from source directory
-		if task.Stage == 0 {
-			LogInfo(true, "NodeManager: Starting source task %s (stage 0) - reading from %s", taskID, nm.sourceDir)
-			// Start source task in a goroutine
-			go nm.startSourceTask(task, taskInfo)
-		}
-
 		// Task process is already running (started in initializeTask)
-		// The separate process will handle tuple processing for non-source tasks
+		// Leader will stream data directly to stage 1 tasks
 		LogInfo(true, "NodeManager: Task %s (PID: %d, Stage: %d) is now running", taskID, taskInfo.PID, task.Stage)
 	}
 
 	return nil
-}
-
-// startSourceTask starts emitting tuples for a source task (stage 0)
-// It reads from the source directory and sends tuples to downstream tasks
-func (nm *NodeManager) startSourceTask(task *Task, taskInfo *TaskInfo) {
-	LogInfo(true, "NodeManager: Starting source task %s - reading from %s", task.TaskID, nm.sourceDir)
-
-	if nm.sourceDir == "" {
-		LogError(true, "NodeManager: SourceDir is empty for task %s, cannot read files", task.TaskID)
-		return
-	}
-
-	// Ensure SourceDir is an absolute path
-	sourceDir := nm.sourceDir
-	if !filepath.IsAbs(sourceDir) {
-		absPath, err := filepath.Abs(sourceDir)
-		if err != nil {
-			LogError(true, "NodeManager: Task %s: Failed to convert SourceDir to absolute path: %v", task.TaskID, err)
-			// Try to use it as-is
-		} else {
-			sourceDir = absPath
-			LogInfo(true, "NodeManager: Task %s: Converted SourceDir to absolute path: %s", task.TaskID, sourceDir)
-		}
-	}
-
-	// Check if source directory exists
-	fileInfo, err := os.Stat(sourceDir)
-	if err != nil {
-		LogError(true, "NodeManager: Task %s: SourceDir does not exist: %s, error: %v", task.TaskID, sourceDir, err)
-		return
-	}
-
-	// Calculate rate limiting delay if InputRate is specified
-	var delay time.Duration
-	if nm.inputRate > 0 {
-		delay = time.Second / time.Duration(nm.inputRate)
-	}
-
-	// If it's a file, read it directly; if it's a directory, read all files in it
-	if !fileInfo.IsDir() {
-		// It's a single file, read it directly
-		LogInfo(true, "NodeManager: Task %s: SourceDir is a file, reading directly: %s", task.TaskID, sourceDir)
-		fileName := filepath.Base(sourceDir)
-		nm.readFileAndEmitTuples(task, sourceDir, fileName, delay)
-		return
-	}
-
-	// Read all files from source directory
-	files, err := os.ReadDir(sourceDir)
-	if err != nil {
-		LogError(true, "NodeManager: Task %s: Failed to read source directory %s: %v", task.TaskID, sourceDir, err)
-		return
-	}
-
-	// Process each file
-	for _, file := range files {
-		if file.IsDir() {
-			continue
-		}
-
-		filePath := filepath.Join(sourceDir, file.Name())
-		nm.readFileAndEmitTuples(task, filePath, file.Name(), delay)
-	}
-
-	LogInfo(true, "NodeManager: Task %s: Finished reading all files from source directory", task.TaskID)
-}
-
-// readFileAndEmitTuples reads a file and emits tuples for each line
-func (nm *NodeManager) readFileAndEmitTuples(task *Task, filePath string, fileName string, delay time.Duration) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		LogError(true, "NodeManager: Task %s: Failed to open file %s: %v", task.TaskID, filePath, err)
-		return
-	}
-	defer file.Close()
-
-	// Read file line by line
-	scanner := bufio.NewScanner(file)
-	lineNumber := 0
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		lineNumber++
-
-		// Create tuple with format: key = "filename:linenumber", value = line
-		tuple := &Tuple{
-			ID:        fmt.Sprintf("%s-%s-%d", task.TaskID, fileName, lineNumber),
-			Key:       fmt.Sprintf("%s:%d", fileName, lineNumber),
-			Value:     line,
-			Timestamp: time.Now(),
-			BatchID:   fileName, // Use filename as batch ID
-			SenderID:  task.TaskID,
-		}
-
-		// Forward tuple to downstream tasks
-		nm.forwardTupleToDownstream(task, tuple)
-
-		// Rate limiting: sleep if InputRate is specified
-		if delay > 0 {
-			time.Sleep(delay)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		LogError(true, "NodeManager: Task %s: Error reading file %s: %v", task.TaskID, filePath, err)
-		return
-	}
-
-	LogInfo(true, "NodeManager: Task %s: Read %d lines from file %s", task.TaskID, lineNumber, fileName)
 }

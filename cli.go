@@ -233,7 +233,9 @@ func (s *Server) parseMultiAppend(args []string) (string, []string, []string) {
 
 // handleRainStorm parses and handles RainStorm job submission command
 // Format: RainStorm <Nstages> <Ntasks_per_stage> <op1_exe> <op2_exe> ... <opNstages_exe> <hydfs_src_directory> <hydfs_dest_filename> <exactly_once> <autoscale_enabled> <INPUT_RATE> <LW> <HW>
-// Simplified: For now, each operation only has an exe path (no args)
+// Each operation can include arguments using "::" as delimiter: "exe::arg1::arg2::..."
+// Example: "filter::ERROR" means exe=filter, args=["ERROR"]
+// Example: "transform" means exe=transform, args=[]
 func (s *Server) handleRainStorm(args []string) {
 	// Minimum required: 2 (Nstages, Ntasks_per_stage) + Nstages (exe paths) + 7 (fixed args at end)
 	if len(args) < 9 {
@@ -302,14 +304,46 @@ func (s *Server) handleRainStorm(args []string) {
 		return
 	}
 
-	// Create StageOps - for now, each operation only has exe (no args)
+	// Create StageOps - parse exe and args
+	// Format: "exe" or "exe::arg1::arg2::..." (using :: as delimiter)
 	stageOps := make([]StageOp, nStages)
 	for i := 0; i < nStages; i++ {
-		stageOps[i] = StageOp{
-			Exe:  operationExes[i],
-			Args: []string{}, // Empty args for now
+		exeWithArgs := operationExes[i]
+
+		// Split by "::" to separate exe from args
+		parts := strings.Split(exeWithArgs, "::")
+		exe := parts[0]
+		var exeArgs []string
+
+		if len(parts) > 1 {
+			// Has arguments - everything after first part is an argument
+			exeArgs = parts[1:]
+		} else {
+			// No arguments
+			exeArgs = []string{}
 		}
-		LogInfo(true, "Parsed stage %d operation: exe=%s", i+1, operationExes[i])
+
+		stageOps[i] = StageOp{
+			Exe:  exe,
+			Args: exeArgs,
+		}
+
+		if len(exeArgs) > 0 {
+			LogInfo(true, "Parsed stage %d operation: exe=%s, args=%v", i+1, exe, exeArgs)
+		} else {
+			LogInfo(true, "Parsed stage %d operation: exe=%s", i+1, exe)
+		}
+	}
+
+	// Determine leader address (source address)
+	// If this node is the leader, use its address; otherwise use introducer address
+	var sourceAddress string
+	if s.IsIntroducer && s.Leader != nil {
+		// This node is the leader
+		sourceAddress = s.Addr
+	} else {
+		// Send to leader (introducer)
+		sourceAddress = s.IntroducerAddr
 	}
 
 	// Create JobSpec
@@ -319,6 +353,7 @@ func (s *Server) handleRainStorm(args []string) {
 		StageOps:      stageOps,
 		SourceDir:     hydfsSrcDir,
 		DestFile:      hydfsDestFile,
+		SourceAddress: sourceAddress,
 		ExactlyOnce:   exactlyOnce,
 		Autoscale:     autoscaleEnabled,
 		InputRate:     inputRate,
