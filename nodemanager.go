@@ -27,13 +27,14 @@ type TaskMetrics struct {
 
 // TaskInfo represents task information needed by NodeManager for management
 type TaskInfo struct {
-	TaskID  string         // Task identifier
-	Task    *Task          // Reference to the task
-	PID     int            // Process ID of the command process
-	Process *os.Process    // Process handle
-	TaskDir string         // Task directory path
-	Stdin   io.WriteCloser // Stdin pipe writer for sending tuples to the process
-	Stdout  io.ReadCloser  // Stdout pipe reader for reading tuples from the process
+	TaskID         string              // Task identifier
+	Task           *Task               // Reference to the task
+	PID            int                 // Process ID of the command process
+	Process        *os.Process         // Process handle
+	TaskDir        string              // Task directory path
+	Stdin          io.WriteCloser      // Stdin pipe writer for sending tuples to the process
+	Stdout         io.ReadCloser       // Stdout pipe reader for reading tuples from the process
+	ExactlyOnceMgr *ExactlyOnceManager // Exactly-once semantics manager
 }
 
 // NodeManager manages all tasks running on a single node
@@ -137,15 +138,18 @@ func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate in
 		return nil, fmt.Errorf("failed to start command process for task %s: %w", task.TaskID, err)
 	}
 
-	// Create TaskInfo with task reference and process info
+	// Determine if this is final stage
+	isFinalStage := nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages
+	exactlyOnceMgr := NewExactlyOnceManager(false, isFinalStage)
 	taskInfo := &TaskInfo{
-		TaskID:  task.TaskID,
-		Task:    task,
-		PID:     pid,
-		Process: process,
-		TaskDir: "", // Not needed for now
-		Stdin:   stdinPipe,
-		Stdout:  stdoutPipe,
+		TaskID:         task.TaskID,
+		Task:           task,
+		PID:            pid,
+		Process:        process,
+		TaskDir:        "", // Not needed for now
+		Stdin:          stdinPipe,
+		Stdout:         stdoutPipe,
+		ExactlyOnceMgr: exactlyOnceMgr,
 	}
 
 	// Start goroutine to read stdout and forward tuples (only for processing stages)
@@ -245,76 +249,6 @@ type TaskConfig struct {
 	InputRate     int               `json:"input_rate"` // Tuples per second (for rate limiting)
 }
 
-// saveTaskConfig saves task configuration to a JSON file
-func (nm *NodeManager) saveTaskConfig(task *Task, configPath string, sourceDir string, inputRate int) error {
-	// Extract taskDir from configPath (parent directory)
-	taskDir := filepath.Dir(configPath)
-
-	// Convert SourceDir to absolute path if it's relative
-	// This ensures the child process can find it regardless of its working directory
-	absSourceDir := sourceDir
-	if sourceDir != "" {
-		// If it's a relative path, make it absolute
-		if !filepath.IsAbs(sourceDir) {
-			// Try to resolve relative to the server's working directory or current directory
-			var err error
-			absSourceDir, err = filepath.Abs(sourceDir)
-			if err != nil {
-				// If absolute conversion fails, log warning but keep original
-				LogError(true, "NodeManager: Failed to convert SourceDir to absolute path: %v, using original: %s", err, sourceDir)
-				absSourceDir = sourceDir
-			}
-		}
-	}
-
-	// Extract port from address for TaskConfig
-	_, portStr, err := net.SplitHostPort(task.Address)
-	port := 0
-	if err == nil {
-		if p, err := strconv.Atoi(portStr); err == nil {
-			port = p
-		}
-	}
-
-	config := TaskConfig{
-		TaskID:        task.TaskID,
-		Stage:         task.Stage,
-		NodeID:        task.NodeID,
-		Port:          port,
-		InputTasks:    make(map[string]string),
-		OutputTargets: make(map[string]string),
-		HydfsLogPath:  task.HydfsLogPath,
-		ExactlyOnce:   task.ExactlyOnce,
-		AutoscaleMode: task.AutoscaleMode,
-		TaskDir:       taskDir,
-		SourceDir:     absSourceDir,
-		InputRate:     inputRate,
-	}
-
-	// Copy maps
-	for k, v := range task.InputTasks {
-		config.InputTasks[k] = v
-	}
-	for k, v := range task.OutputTargets {
-		config.OutputTargets[k] = v
-	}
-
-	// Serialize to JSON
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal task config: %w", err)
-	}
-
-	// Write to file
-	err = os.WriteFile(configPath, data, 0644)
-	if err != nil {
-		return fmt.Errorf("failed to write task config file: %w", err)
-	}
-
-	LogInfo(true, "NodeManager: Saved task config to %s", configPath)
-	return nil
-}
-
 // getTaskDirectory returns the directory path for a task
 func (nm *NodeManager) getTaskDirectory(taskID string) string {
 	// Use server's LocalDirectory as base, create tasks subdirectory
@@ -392,18 +326,62 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			continue
 		}
 
-		// Parse JSON tuple from the line
-		var tuple Tuple
-		if err := json.Unmarshal([]byte(line), &tuple); err != nil {
-			LogError(true, "NodeManager: Task %s: Failed to parse tuple from line %d: %v (line: %s)", task.TaskID, lineNum, err, line)
+		// Parse structured output format: {OriginalTupleId, OutputTuples}
+		var outputData map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &outputData); err != nil {
+			LogError(true, "NodeManager: Task %s: Failed to parse output from line %d: %v (line: %s)", task.TaskID, lineNum, err, line)
 			continue
 		}
 
-		// Set sender ID to this task
-		tuple.SenderID = task.TaskID
+		// Extract OriginalTupleId
+		originalID, ok := outputData["OriginalTupleId"].(string)
+		if !ok || originalID == "" {
+			LogError(true, "NodeManager: Task %s: Missing or invalid OriginalTupleId on line %d", task.TaskID, lineNum)
+			continue
+		}
 
-		// Forward tuple to all downstream tasks
-		nm.forwardTupleToDownstream(task, &tuple)
+		// Extract OutputTuples array
+		outputTuplesRaw, ok := outputData["OutputTuples"]
+		if !ok {
+			LogError(true, "NodeManager: Task %s: Missing OutputTuples on line %d", task.TaskID, lineNum)
+			continue
+		}
+
+		// Convert to []Tuple
+		outputTuplesJSON, err := json.Marshal(outputTuplesRaw)
+		if err != nil {
+			LogError(true, "NodeManager: Task %s: Failed to marshal OutputTuples on line %d: %v", task.TaskID, lineNum, err)
+			continue
+		}
+
+		var outputTuples []Tuple
+		if err := json.Unmarshal(outputTuplesJSON, &outputTuples); err != nil {
+			LogError(true, "NodeManager: Task %s: Failed to unmarshal OutputTuples on line %d: %v", task.TaskID, lineNum, err)
+			continue
+		}
+
+		// Set expected output count based on array length
+		outputCount := len(outputTuples)
+		if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+			taskInfo.ExactlyOnceMgr.SetExpectedOutputCount(originalID, outputCount)
+		}
+
+		// Process each tuple in the array
+		for i := range outputTuples {
+			tuple := &outputTuples[i]
+			// Set sender ID to this task
+			tuple.SenderID = task.TaskID
+
+			// Forward tuple to downstream tasks (this will add to sent_tuples if exactly-once is enabled)
+			nm.forwardTupleToDownstream(task, taskInfo, tuple, originalID)
+
+			// Increment output count for the original tuple
+			if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+				taskInfo.ExactlyOnceMgr.IncrementOutputCount(originalID)
+			}
+		}
+
+		LogInfo(true, "NodeManager: Task %s: Processed %d output tuples for original_id=%s", task.TaskID, outputCount, originalID)
 	}
 
 	// Check for scanner errors
@@ -416,7 +394,8 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 
 // forwardTupleToDownstream forwards a tuple to a downstream task based on key hashing
 // If this is the final stage, it writes the tuple to the output file instead
-func (nm *NodeManager) forwardTupleToDownstream(task *Task, tuple *Tuple) {
+// originalID is the ID of the received tuple that generated this output (for exactly-once tracking)
+func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, tuple *Tuple, originalID string) {
 	// Check if this is the final stage (last processing stage)
 	// Stages are: 1, 2, ..., NStages (processing stages)
 	// Final stage = NStages
@@ -449,6 +428,13 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, tuple *Tuple) {
 		BatchID:   tuple.BatchID,
 		SenderID:  tuple.SenderID,
 		TaskID:    selectedTaskID, // Set target task ID for routing
+	}
+
+	// Exactly-once semantics: Add to sent_tuples before sending
+	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+		taskInfo.ExactlyOnceMgr.AddSentTuple(&forwardTuple, originalID, selectedAddr)
+		// Note: We don't mark as processed here - that happens when all outputs are sent
+		// (handled by IncrementOutputCount in readTaskOutput)
 	}
 
 	// Send tuple to the selected downstream task via Rainstorm TCP RPC
