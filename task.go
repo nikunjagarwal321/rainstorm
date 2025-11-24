@@ -14,14 +14,14 @@ type Tuple struct {
 	Timestamp time.Time // Timestamp when tuple was created
 	BatchID   string    // Optional batch ID for batching
 	SenderID  string    // Upstream task ID that sent this tuple
+	TaskID    string    // Target task ID for routing (where this tuple should be sent)
 }
 
 // TaskStatus represents the current status of a task (as integer enum)
 type TaskStatus int
 
 const (
-	TaskInitializing TaskStatus = iota
-	TaskRunning
+	TaskRunning TaskStatus = iota
 	TaskFailed
 	TaskStopped
 )
@@ -34,9 +34,9 @@ type Task struct {
 	TaskID        string            `json:"task_id"`        // Unique task identifier
 	Stage         int               `json:"stage"`          // Stage number this task belongs to
 	NodeID        string            `json:"node_id"`        // Node hosting this task
-	Port          int               `json:"port"`           // Port to listen for incoming tuples
-	InputTasks    map[string]string `json:"input_tasks"`    // Upstream taskID -> "Node:Port" (for ACKs)
-	OutputTargets map[string]string `json:"output_targets"` // Downstream taskID -> "Node:Port"
+	Address       string            `json:"address"`        // Full address (host:port) where this task listens
+	InputTasks    map[string]string `json:"input_tasks"`    // Upstream taskID -> address (for ACKs)
+	OutputTargets map[string]string `json:"output_targets"` // Downstream taskID -> address
 	InFlight      map[string]*Tuple `json:"-"`              // Map of tuple ID to tuple for exactly-once tracking (not serialized)
 	ProcessFunc   ProcessFunc       `json:"-"`              // Function to process tuples (not serialized)
 	HydfsLogPath  string            `json:"hydfs_log_path"` // Path to HyDFS log file
@@ -60,18 +60,18 @@ func NewTask(taskID string, stage int) *Task {
 	}
 }
 
-// AddInputTask adds an upstream task with its node:port address (for ACKs)
-func (t *Task) AddInputTask(taskID string, nodePort string) {
+// AddInputTask adds an upstream task with its address (for ACKs)
+func (t *Task) AddInputTask(taskID string, address string) {
 	t.Mutex.Lock()
 	defer t.Mutex.Unlock()
-	t.InputTasks[taskID] = nodePort
+	t.InputTasks[taskID] = address
 }
 
-// AddOutputTarget adds a downstream task target
-func (t *Task) AddOutputTarget(taskID string, nodePort string) {
+// AddOutputTarget adds a downstream task target with its address
+func (t *Task) AddOutputTarget(taskID string, address string) {
 	t.Mutex.Lock()
 	defer t.Mutex.Unlock()
-	t.OutputTargets[taskID] = nodePort
+	t.OutputTargets[taskID] = address
 }
 
 // SetProcessFunc sets the processing function for this task

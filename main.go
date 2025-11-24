@@ -71,10 +71,18 @@ func runTaskListener(taskConfigPath string) {
 
 	// Initialize task listener state
 	taskListener := &TaskListener{
-		Config:    config,
-		InFlight:  make(map[string]*Tuple),
-		Processed: make(map[string]bool), // For duplicate detection
-		mu:        sync.RWMutex{},
+		Config:         config,
+		InFlight:       make(map[string]*Tuple),
+		Processed:      make(map[string]bool), // For duplicate detection
+		OutputConns:    make(map[string]net.Conn),
+		OutputEncoders: make(map[string]*json.Encoder),
+		mu:             sync.RWMutex{},
+	}
+
+	// Initialize persistent connections to downstream tasks
+	if err := taskListener.initializeOutputConnections(); err != nil {
+		fmt.Printf("Task %s: Failed to initialize output connections: %v\n", config.TaskID, err)
+		// Continue anyway - connections will be established on-demand
 	}
 
 	// Start listening on port
@@ -107,10 +115,13 @@ func runTaskListener(taskConfigPath string) {
 
 // TaskListener manages the state for a task listener process
 type TaskListener struct {
-	Config    *TaskConfig
-	InFlight  map[string]*Tuple // Map of tuple ID to tuple (for exactly-once tracking)
-	Processed map[string]bool   // Set of processed tuple IDs (for duplicate detection)
-	mu        sync.RWMutex      // Mutex for thread-safe access
+	Config         *TaskConfig
+	InFlight       map[string]*Tuple        // Map of tuple ID to tuple (for exactly-once tracking)
+	Processed      map[string]bool          // Set of processed tuple IDs (for duplicate detection)
+	OutputConns    map[string]net.Conn      // Map of downstream taskID -> connection (persistent connections)
+	OutputEncoders map[string]*json.Encoder // Map of downstream taskID -> encoder (for the connection)
+	connMu         sync.RWMutex             // Mutex for thread-safe access to connections
+	mu             sync.RWMutex             // Mutex for thread-safe access to other state
 }
 
 // handleConnection handles a single connection and processes incoming tuples
@@ -185,7 +196,7 @@ func (tl *TaskListener) processTupleLogic(tuple *Tuple) []*Tuple {
 
 	// Create output tuple (pass through for now)
 	outputTuple := &Tuple{
-		ID:        fmt.Sprintf("%s-out", tuple.ID),
+		ID:        fmt.Sprintf("tuple-%s-out", time.Now()),
 		Key:       tuple.Key,
 		Value:     tuple.Value,
 		Timestamp: time.Now(),
@@ -200,9 +211,13 @@ func (tl *TaskListener) processTupleLogic(tuple *Tuple) []*Tuple {
 // sendACK sends an ACK back to the upstream task
 func (tl *TaskListener) sendACK(senderTaskID string, tupleID string) {
 	// Get the upstream task's address from InputTasks
+	if tl.Config.Stage == 0 {
+		LogInfo(true, "Task %s: Source Task. No ACK \n", tl.Config.TaskID)
+		return
+	}
 	upstreamAddr, exists := tl.Config.InputTasks[senderTaskID]
 	if !exists {
-		fmt.Printf("Task %s: Cannot send ACK - upstream task %s not found in InputTasks\n", tl.Config.TaskID, senderTaskID)
+		LogInfo(true, "Task %s: Cannot send ACK - upstream task %s not found in InputTasks\n", tl.Config.TaskID, senderTaskID)
 		return
 	}
 
@@ -230,25 +245,87 @@ func (tl *TaskListener) sendACK(senderTaskID string, tupleID string) {
 	fmt.Printf("Task %s: Sent ACK for tuple %s to upstream task %s\n", tl.Config.TaskID, tupleID, senderTaskID)
 }
 
-// forwardTuple forwards a tuple to downstream tasks
-func (tl *TaskListener) forwardTuple(tuple *Tuple) {
-	// Forward to all downstream tasks
+// initializeOutputConnections establishes persistent connections to all downstream tasks
+func (tl *TaskListener) initializeOutputConnections() error {
+	tl.connMu.Lock()
+	defer tl.connMu.Unlock()
+
 	for downstreamTaskID, downstreamAddr := range tl.Config.OutputTargets {
 		conn, err := net.Dial("tcp", downstreamAddr)
 		if err != nil {
 			fmt.Printf("Task %s: Failed to connect to downstream task %s at %s: %v\n", tl.Config.TaskID, downstreamTaskID, downstreamAddr, err)
+			// Don't fail completely - we'll retry on-demand
 			continue
 		}
 
-		encoder := json.NewEncoder(conn)
+		tl.OutputConns[downstreamTaskID] = conn
+		tl.OutputEncoders[downstreamTaskID] = json.NewEncoder(conn)
+		fmt.Printf("Task %s: Established connection to downstream task %s at %s\n", tl.Config.TaskID, downstreamTaskID, downstreamAddr)
+	}
+
+	return nil
+}
+
+// getOrCreateConnection gets an existing connection or creates a new one
+func (tl *TaskListener) getOrCreateConnection(downstreamTaskID string, downstreamAddr string) (net.Conn, *json.Encoder, error) {
+	tl.connMu.RLock()
+	conn, exists := tl.OutputConns[downstreamTaskID]
+	encoder, encoderExists := tl.OutputEncoders[downstreamTaskID]
+	tl.connMu.RUnlock()
+
+	// If connection exists and is valid, return it
+	// We'll detect broken connections when we try to write
+	if exists && encoderExists && conn != nil {
+		return conn, encoder, nil
+	}
+
+	// Create new connection
+	tl.connMu.Lock()
+	defer tl.connMu.Unlock()
+
+	// Double-check after acquiring write lock (another goroutine might have created it)
+	if existingConn, exists := tl.OutputConns[downstreamTaskID]; exists && existingConn != nil {
+		if existingEncoder, encoderExists := tl.OutputEncoders[downstreamTaskID]; encoderExists {
+			return existingConn, existingEncoder, nil
+		}
+	}
+
+	newConn, err := net.Dial("tcp", downstreamAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to connect to downstream task %s at %s: %w", downstreamTaskID, downstreamAddr, err)
+	}
+
+	newEncoder := json.NewEncoder(newConn)
+	tl.OutputConns[downstreamTaskID] = newConn
+	tl.OutputEncoders[downstreamTaskID] = newEncoder
+
+	fmt.Printf("Task %s: Established/reconnected to downstream task %s at %s\n", tl.Config.TaskID, downstreamTaskID, downstreamAddr)
+	return newConn, newEncoder, nil
+}
+
+// forwardTuple forwards a tuple to downstream tasks using persistent connections
+func (tl *TaskListener) forwardTuple(tuple *Tuple) {
+	// Forward to all downstream tasks
+	for downstreamTaskID, downstreamAddr := range tl.Config.OutputTargets {
+		conn, encoder, err := tl.getOrCreateConnection(downstreamTaskID, downstreamAddr)
+		if err != nil {
+			fmt.Printf("Task %s: Failed to get connection to downstream task %s: %v\n", tl.Config.TaskID, downstreamTaskID, err)
+			continue
+		}
+
+		// Use the persistent connection to send the tuple
 		if err := encoder.Encode(tuple); err != nil {
-			fmt.Printf("Task %s: Failed to forward tuple to %s: %v\n", tl.Config.TaskID, downstreamTaskID, err)
+			fmt.Printf("Task %s: Failed to forward tuple to %s: %v (connection may be broken, will retry)\n", tl.Config.TaskID, downstreamTaskID, err)
+			// Remove broken connection so it will be recreated on next send
+			tl.connMu.Lock()
+			delete(tl.OutputConns, downstreamTaskID)
+			delete(tl.OutputEncoders, downstreamTaskID)
+			tl.connMu.Unlock()
 			conn.Close()
 			continue
 		}
 
 		fmt.Printf("Task %s: Forwarded tuple ID=%s to downstream task %s\n", tl.Config.TaskID, tuple.ID, downstreamTaskID)
-		conn.Close()
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -167,8 +168,13 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 	timestamp := time.Now().Unix()
 
 	// Create tasks for each stage
+	// Stage 0 is the source stage (reads from files, no processing)
+	// Stages 1 to NStages are processing stages (use StageOps)
+	// Total stages = NStages + 1
 	taskIDCounter := 0
-	for stage := 0; stage < job.NStages; stage++ {
+	totalStages := job.NStages + 1 // Stage 0 (source) + NStages processing stages
+
+	for stage := 0; stage < totalStages; stage++ {
 		topology.Stages = append(topology.Stages, stage)
 
 		// Create TasksPerStage tasks for this stage
@@ -194,7 +200,7 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 			}
 
 			// Set up OutputTargets for downstream tasks
-			if stage < job.NStages-1 {
+			if stage < totalStages-1 {
 				// Connect to all tasks in next stage
 				for nextTaskIdx := 0; nextTaskIdx < job.TasksPerStage; nextTaskIdx++ {
 					nextTaskID := fmt.Sprintf("task-%d-%d-%d", stage+1, nextTaskIdx, timestamp)
@@ -208,7 +214,7 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 		}
 	}
 
-	LogInfo(true, "Leader: Created topology with %d tasks across %d stages", len(topology.Tasks), job.NStages)
+	LogInfo(true, "Leader: Created topology with %d tasks across %d stages (stage 0 = source, stages 1-%d = processing)", len(topology.Tasks), totalStages, job.NStages)
 	return topology, nil
 }
 
@@ -318,7 +324,7 @@ func (l *Leader) SendTopologyToNodes() error {
 	}
 
 	for nodeAddr := range nodeSet {
-		resp, err := CallInitializeTasks(nodeAddr, topology.JobID, topology, assignments, sourceDir, inputRate, l.server)
+		resp, err := CallInitializeTasks(nodeAddr, topology.JobID, topology, assignments, l.JobSpec, sourceDir, inputRate, l.server)
 		if err != nil {
 			LogError(true, "Leader: Failed to send topology to node %s: %v", nodeAddr, err)
 			errors = append(errors, fmt.Errorf("node %s: %w", nodeAddr, err))
@@ -366,64 +372,42 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 		LogInfo(true, "Leader: Assigned task %s to node %s", taskID, nodeAddr)
 	}
 
-	// Pass 1: Set NodeID and Port for all tasks (per-node port counter)
-	portBase := 7000                         // Base port for task communication
-	nodePortCounters := make(map[string]int) // Per-node port counter
-
-	// TODO: remove this logic
-	portIndex := 0
-
+	// Pass 1: Set NodeID and Address for all tasks (all tasks on same node use node port + 2000)
 	for taskID, task := range topology.Tasks {
 		if nodeAddr, exists := assignments[taskID]; exists {
-			// Initialize counter for this node if not exists
-			if _, exists := nodePortCounters[nodeAddr]; !exists {
-				nodePortCounters[nodeAddr] = 0
-			}
-
 			task.NodeID = nodeAddr
-			// TODO : uncomment this
-			// task.Port = portBase + nodePortCounters[nodeAddr]
-			task.Port = portBase + portIndex
-			portIndex++
-			nodePortCounters[nodeAddr]++
-			LogInfo(true, "Leader: Set task %s NodeID=%s, Port=%d", taskID, nodeAddr, task.Port)
+
+			// Extract host and port from node address, add 2000 to port
+			host, portStr, _ := net.SplitHostPort(nodeAddr)
+
+			port, _ := strconv.Atoi(portStr)
+
+			// Set address with port + 2000
+			task.Address = fmt.Sprintf("%s:%d", host, port+2000)
+			LogInfo(true, "Leader: Set task %s NodeID=%s, Address=%s", taskID, nodeAddr, task.Address)
 		}
 	}
 
-	// Pass 2: Fill InputTasks and OutputTargets (now all Ports are set)
+	// Pass 2: Fill InputTasks and OutputTargets (now all Addresses are set)
 	for taskID, task := range topology.Tasks {
-		// Update InputTasks with actual node:port addresses for upstream tasks (for ACKs)
+		// Update InputTasks with actual addresses for upstream tasks (for ACKs)
 		for upstreamTaskID := range task.InputTasks {
-			if upstreamNodeAddr, exists := assignments[upstreamTaskID]; exists {
-				// Find the port for the upstream task (already set in Pass 1)
+			if _, exists := assignments[upstreamTaskID]; exists {
+				// Find the address for the upstream task (already set in Pass 1)
 				if upstreamTask, exists := topology.Tasks[upstreamTaskID]; exists {
-					// Extract host/IP from node address (nodeAddr might be "host:port", we only need host)
-					host, _, err := net.SplitHostPort(upstreamNodeAddr)
-					if err != nil {
-						// If SplitHostPort fails, assume the address is just a hostname/IP
-						host = upstreamNodeAddr
-					}
-					nodePort := fmt.Sprintf("%s:%d", host, upstreamTask.Port)
-					task.InputTasks[upstreamTaskID] = nodePort
-					LogInfo(true, "Leader: Set InputTask for task %s <- %s at %s", taskID, upstreamTaskID, nodePort)
+					task.InputTasks[upstreamTaskID] = upstreamTask.Address
+					LogInfo(true, "Leader: Set InputTask for task %s <- %s at %s", taskID, upstreamTaskID, upstreamTask.Address)
 				}
 			}
 		}
 
-		// Update OutputTargets with actual node:port addresses for downstream tasks
+		// Update OutputTargets with actual addresses for downstream tasks
 		for downstreamTaskID := range task.OutputTargets {
-			if downstreamNodeAddr, exists := assignments[downstreamTaskID]; exists {
-				// Find the port for the downstream task (already set in Pass 1)
+			if _, exists := assignments[downstreamTaskID]; exists {
+				// Find the address for the downstream task (already set in Pass 1)
 				if downstreamTask, exists := topology.Tasks[downstreamTaskID]; exists {
-					// Extract host/IP from node address (nodeAddr might be "host:port", we only need host)
-					host, _, err := net.SplitHostPort(downstreamNodeAddr)
-					if err != nil {
-						// If SplitHostPort fails, assume the address is just a hostname/IP
-						host = downstreamNodeAddr
-					}
-					nodePort := fmt.Sprintf("%s:%d", host, downstreamTask.Port)
-					task.OutputTargets[downstreamTaskID] = nodePort
-					LogInfo(true, "Leader: Set OutputTarget for task %s -> %s at %s", taskID, downstreamTaskID, nodePort)
+					task.OutputTargets[downstreamTaskID] = downstreamTask.Address
+					LogInfo(true, "Leader: Set OutputTarget for task %s -> %s at %s", taskID, downstreamTaskID, downstreamTask.Address)
 				}
 			}
 		}

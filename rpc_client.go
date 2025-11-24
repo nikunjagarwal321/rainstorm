@@ -195,11 +195,12 @@ func (s *Server) fetchMetadataFromNode(node Member, start, end big.Int) *Metadat
 }
 
 // CallInitializeTasks makes an RPC call to initialize tasks on a remote node
-func CallInitializeTasks(address string, jobID string, topology *Topology, assignments map[string]string, sourceDir string, inputRate int, server *Server) (*InitializeTasksResponse, error) {
+func CallInitializeTasks(address string, jobID string, topology *Topology, assignments map[string]string, jobSpec *JobSpec, sourceDir string, inputRate int, server *Server) (*InitializeTasksResponse, error) {
 	req := &InitializeTasksRequest{
 		JobID:       jobID,
 		Topology:    topology,
 		Assignments: assignments,
+		JobSpec:     jobSpec,
 		SourceDir:   sourceDir,
 		InputRate:   inputRate,
 	}

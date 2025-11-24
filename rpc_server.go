@@ -197,7 +197,7 @@ func (s *Server) StartRPCServer() error {
 		LogError(true, "Failed to clear hydfs folder: %v", err)
 		// Continue anyway - this is not a fatal error
 	}
-
+	go s.startRainstormListener() // Start TCP RPC server on port+2000
 	go s.listenForMessages(conn)
 	go s.sendTimelyMessagesAsPerProtocol(gossipOrSwimPingInterval)
 	go s.increaseHeartbeat(heartbeatInterval)
@@ -206,7 +206,7 @@ func (s *Server) StartRPCServer() error {
 	go s.startCLI(cmdChan)
 	go s.StartHyDFSGRPCServer()
 	// go s.garbageCollectorProcess(garbageCollectorInterval)
-	go s.mergeMetadataProcess(mergeInterval)
+	// go s.mergeMetadataProcess(mergeInterval)
 
 	// main loop processes commands
 	for cmd := range cmdChan {
@@ -534,7 +534,7 @@ func (ds *DistributedSystemService) InitializeTasks(req *InitializeTasksRequest,
 
 	LogInfo(true, "Received InitializeTasks request for job %s", req.JobID)
 
-	err := ds.server.NodeManager.InitializeTasks(req.Topology, req.Assignments, req.SourceDir, req.InputRate)
+	err := ds.server.NodeManager.InitializeTasks(req.Topology, req.Assignments, req.JobSpec, req.SourceDir, req.InputRate)
 	if err != nil {
 		resp.Success = false
 		resp.Message = fmt.Sprintf("Failed to initialize tasks: %v", err)
