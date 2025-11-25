@@ -11,13 +11,14 @@ import (
 
 // Tuple represents a data tuple (same structure as in task.go)
 type Tuple struct {
-	ID        string
-	Key       string
-	Value     string
-	Timestamp time.Time
-	BatchID   string
-	SenderID  string
-	TaskID    string
+	ID         string
+	Key        string
+	Value      string
+	Timestamp  time.Time
+	BatchID    string
+	SenderID   string
+	TaskID     string
+	OriginalID string // Original input tuple ID that generated this output
 }
 
 func main() {
@@ -52,17 +53,32 @@ func main() {
 
 		// Check if the tuple's Value contains the pattern (case-sensitive)
 		// Also check Key in case the pattern is in the key
-		if strings.Contains(tuple.Value, pattern) || strings.Contains(tuple.Key, pattern) {
-			// Marshal back to JSON and write to stdout
-			outputJSON, err := json.Marshal(tuple)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error marshaling tuple: %v\n", err)
-				continue
-			}
+		outputTuples := make([]Tuple, 0)
 
-			// Write to stdout (one tuple per line)
-			fmt.Println(string(outputJSON))
+		if strings.Contains(tuple.Value, pattern) || strings.Contains(tuple.Key, pattern) {
+			// Set OriginalID to track which input tuple generated this output
+			if tuple.OriginalID == "" {
+				tuple.OriginalID = tuple.ID
+			}
+			// Add tuple to output array (filter passes through)
+			outputTuples = append(outputTuples, tuple)
 		}
+		// If pattern doesn't match, outputTuples remains empty (filtered out)
+
+		// Output structured format with OriginalTupleId and OutputTuples
+		output := map[string]interface{}{
+			"OriginalTupleId": tuple.ID,
+			"OutputTuples":    outputTuples,
+		}
+
+		outputJSON, err := json.Marshal(output)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error marshaling output: %v\n", err)
+			continue
+		}
+
+		// Write to stdout (one line per input tuple)
+		fmt.Println(string(outputJSON))
 	}
 
 	// Check for scanner errors

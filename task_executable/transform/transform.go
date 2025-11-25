@@ -48,26 +48,48 @@ func main() {
 			continue
 		}
 
-		// Transform the Value field: extract fields 1-3 (comma-separated)
+		// Transform the Value field: split by comma and output fields 1-3 as separate tuples
 		fields := strings.Split(tuple.Value, ",")
-		if len(fields) >= 3 {
-			// Extract fields 1-3 (indices 0, 1, 2)
-			transformedValue := strings.Join(fields[0:3], ",")
-			tuple.Value = transformedValue
-		} else if len(fields) > 0 {
-			// If less than 3 fields, use what we have
-			tuple.Value = strings.Join(fields, ",")
-		}
-		// If no commas, keep the original value
 
-		// Marshal back to JSON and write to stdout
-		outputJSON, err := json.Marshal(tuple)
+		// Determine how many fields to output (up to 3)
+		numFields := len(fields)
+		if numFields > 3 {
+			numFields = 3
+		}
+
+		// Create array of output tuples
+		outputTuples := make([]Tuple, 0, numFields)
+
+		if numFields > 0 {
+			// Output each of the first 3 fields as a separate tuple
+			for i := 0; i < numFields; i++ {
+				// Create a new tuple for each field
+				outputTuple := Tuple{
+					ID:        fmt.Sprintf("%s-%d", tuple.ID, i), // Unique ID for each output tuple
+					Key:       tuple.Key,
+					Value:     strings.TrimSpace(fields[i]), // Each field becomes a separate tuple value
+					Timestamp: tuple.Timestamp,
+					BatchID:   tuple.BatchID,
+					SenderID:  tuple.SenderID,
+					TaskID:    tuple.TaskID,
+				}
+				outputTuples = append(outputTuples, outputTuple)
+			}
+		}
+
+		// Output structured format with OriginalTupleId and OutputTuples
+		output := map[string]interface{}{
+			"OriginalTupleId": tuple.ID,
+			"OutputTuples":    outputTuples,
+		}
+
+		outputJSON, err := json.Marshal(output)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error marshaling tuple: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error marshaling output: %v\n", err)
 			continue
 		}
 
-		// Write to stdout (one tuple per line)
+		// Write to stdout (one line per input tuple)
 		fmt.Println(string(outputJSON))
 	}
 
