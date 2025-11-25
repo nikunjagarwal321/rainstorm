@@ -32,18 +32,6 @@ type JobSpec struct {
 	HW            int       // Higher watermark / batch size
 }
 
-// TaskSpec represents a task specification for initialization
-type TaskSpec struct {
-	TaskID        string
-	Stage         int
-	ProcessFunc   ProcessFunc
-	InputTasks    map[string]string // Upstream taskID -> "Node:Port"
-	OutputTargets map[string]string
-	ExactlyOnce   bool
-	AutoscaleMode bool
-	HydfsLogPath  string
-}
-
 // Topology represents the complete streaming topology
 type Topology struct {
 	JobID  string           // Unique job identifier
@@ -132,8 +120,8 @@ func (l *Leader) SubmitJob(job *JobSpec) error {
 
 	LogInfo(true, "Leader: Computed task assignments for %d tasks", len(assignments))
 
-	// Step 3: Send topology to all nodes
-	err = l.SendTopologyToNodes()
+	// Step 3: Initialize all tasks and update topology
+	err = l.InitializeTasks()
 	if err != nil {
 		return fmt.Errorf("failed to send topology to nodes: %w", err)
 	}
@@ -229,25 +217,6 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 	return topology, nil
 }
 
-// ScheduleTasks computes task placement and assigns tasks to nodes
-func (l *Leader) ScheduleTasks() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.Topology == nil {
-		return fmt.Errorf("no topology to schedule")
-	}
-
-	LogInfo(true, "Leader: Scheduling %d tasks", len(l.Topology.Tasks))
-
-	// TODO: Get alive nodes
-	// TODO: Compute task placement (round-robin or other strategy)
-	// TODO: Assign tasks to nodes
-	// TODO: Update NodeManagers
-
-	return nil
-}
-
 // UpdateTopology updates the topology when tasks are added/removed
 func (l *Leader) UpdateTopology() error {
 	l.mu.Lock()
@@ -270,9 +239,9 @@ func (l *Leader) HandleTaskFailure(taskID string) error {
 	LogInfo(true, "Leader: Handling failure of task %s", taskID)
 
 	// TODO: Mark task as failed
-	// TODO: Determine recovery strategy (restart, reassign, etc.)
+	// TODO: Reassign
 	// TODO: Update topology
-	// TODO: Notify affected NodeManagers
+	// TODO: Notify NodeManagers
 
 	return nil
 }
@@ -297,10 +266,10 @@ func (l *Leader) Autoscale() error {
 	return nil
 }
 
-// SendTopologyToNodes sends the full topology and assignments to all nodes
+// InitializeTasks sends the full topology and assignments to all nodes to initialize tasks
 // Returns error if any node fails to initialize tasks (readiness check is implicit in response)
 // Assumes assignments have already been computed and stored in l.Assignments
-func (l *Leader) SendTopologyToNodes() error {
+func (l *Leader) InitializeTasks() error {
 	l.mu.RLock()
 	topology := l.Topology
 	assignments := l.Assignments
@@ -358,6 +327,132 @@ func (l *Leader) SendTopologyToNodes() error {
 
 	LogInfo(true, "Leader: All nodes initialized tasks successfully")
 	return nil
+}
+
+// AddTaskToNode adds a new task to a specific node via RPC
+// This is used for dynamic task addition (e.g., autoscaling)
+func (l *Leader) AddTaskToNode(task *Task, nodeAddress string) error {
+	l.mu.RLock()
+	jobSpec := l.JobSpec
+	l.mu.RUnlock()
+
+	if jobSpec == nil {
+		return fmt.Errorf("no job spec available")
+	}
+
+	if task == nil {
+		return fmt.Errorf("task is nil")
+	}
+
+	LogInfo(true, "Leader: Adding task %s to node %s", task.TaskID, nodeAddress)
+
+	// Call AddTask RPC on the target node
+	resp, err := CallAddTask(nodeAddress, task, jobSpec, l.server)
+	if err != nil {
+		return fmt.Errorf("failed to add task %s to node %s: %w", task.TaskID, nodeAddress, err)
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("node %s failed to add task %s: %s", nodeAddress, task.TaskID, resp.Message)
+	}
+
+	LogInfo(true, "Leader: Successfully added task %s to node %s", task.TaskID, nodeAddress)
+	return nil
+}
+
+// SendTopologyUpdate sends topology updates to all nodes
+// This updates existing tasks' InputTasks and OutputTargets on nodes
+func (l *Leader) SendTopologyUpdate() error {
+	l.mu.RLock()
+	topology := l.Topology
+	assignments := l.Assignments
+	l.mu.RUnlock()
+
+	if topology == nil {
+		return fmt.Errorf("no topology to send")
+	}
+
+	LogInfo(true, "Leader: Sending topology update to nodes for job %s", topology.JobID)
+
+	// Get all unique nodes that have tasks assigned
+	nodeSet := make(map[string]bool)
+	for _, nodeAddr := range assignments {
+		nodeSet[nodeAddr] = true
+	}
+
+	LogInfo(true, "Leader: Sending topology update to %d nodes", len(nodeSet))
+
+	// Send topology update to each node
+	var errors []error
+	for nodeAddr := range nodeSet {
+		resp, err := CallUpdateTopology(nodeAddr, topology, l.server)
+		if err != nil {
+			LogError(true, "Leader: Failed to send topology update to node %s: %v", nodeAddr, err)
+			errors = append(errors, fmt.Errorf("node %s: %w", nodeAddr, err))
+			continue
+		}
+
+		if !resp.Success {
+			LogError(true, "Leader: Node %s failed to update topology: %s", nodeAddr, resp.Message)
+			errors = append(errors, fmt.Errorf("node %s: %s", nodeAddr, resp.Message))
+			continue
+		}
+
+		LogInfo(true, "Leader: Node %s successfully updated topology", nodeAddr)
+	}
+
+	if len(errors) > 0 {
+		return fmt.Errorf("failed to update topology on %d nodes: %v", len(errors), errors)
+	}
+
+	LogInfo(true, "Leader: All nodes successfully updated topology")
+	return nil
+}
+
+// KillTaskOnNode kills a task process on a specific node
+// This is used for task removal or scaling down
+func (l *Leader) KillTaskOnNode(taskID string, nodeAddress string) error {
+	if taskID == "" {
+		return fmt.Errorf("taskID is empty")
+	}
+
+	if nodeAddress == "" {
+		return fmt.Errorf("nodeAddress is empty")
+	}
+
+	LogInfo(true, "Leader: Killing task %s on node %s", taskID, nodeAddress)
+
+	// Call KillTask RPC on the target node
+	resp, err := CallKillTask(nodeAddress, taskID, l.server)
+	if err != nil {
+		return fmt.Errorf("failed to kill task %s on node %s: %w", taskID, nodeAddress, err)
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("node %s failed to kill task %s: %s", nodeAddress, taskID, resp.Message)
+	}
+
+	LogInfo(true, "Leader: Successfully killed task %s on node %s", taskID, nodeAddress)
+	return nil
+}
+
+// UpdateMetrics updates metrics and task status from a node's report
+func (l *Leader) UpdateMetrics(report *NodeMetricsReport) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Update task metrics
+	for _, metrics := range report.TaskMetrics {
+		l.Metrics[metrics.TaskID] = metrics
+	}
+
+	// Note: We don't store task status in leader currently, but we could if needed
+	// For now, we just log the status updates
+	for _, statusReport := range report.TaskStatus {
+		LogInfo(false, "Leader: Task %s status: %d (from node %s)", statusReport.TaskID, statusReport.Status, report.NodeID)
+	}
+
+	LogInfo(false, "Leader: Updated metrics for %d tasks from node %s", len(report.TaskMetrics), report.NodeID)
 }
 
 // computeTaskAssignments computes which tasks should run on which nodes (round-robin)

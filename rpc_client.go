@@ -220,3 +220,49 @@ func CallSubmitJob(address string, jobSpec *JobSpec, server *Server) (*SubmitJob
 	err := makeRPCCall(address, "SubmitJob", req, &resp, server)
 	return &resp, err
 }
+
+// CallAddTask makes an RPC call to add a task to a remote node
+func CallAddTask(address string, task *Task, jobSpec *JobSpec, server *Server) (*AddTaskResponse, error) {
+	req := &AddTaskRequest{
+		Task:        task,
+		NodeAddress: address,
+		JobSpec:     jobSpec,
+	}
+	var resp AddTaskResponse
+	LogInfo(true, "Making AddTask call to %s for task %s", address, task.TaskID)
+	err := makeRPCCall(address, "AddTask", req, &resp, server)
+	return &resp, err
+}
+
+// CallUpdateTopology makes an RPC call to update topology on a remote node
+func CallUpdateTopology(address string, topology *Topology, server *Server) (*UpdateTopologyResponse, error) {
+	req := &UpdateTopologyRequest{
+		Topology: topology,
+	}
+	var resp UpdateTopologyResponse
+	LogInfo(true, "Making UpdateTopology call to %s for job %s", address, topology.JobID)
+	err := makeRPCCall(address, "UpdateTopology", req, &resp, server)
+	return &resp, err
+}
+
+// CallKillTask makes an RPC call to kill a task process on a remote node
+func CallKillTask(address string, taskID string, server *Server) (*KillTaskResponse, error) {
+	req := &KillTaskRequest{
+		TaskID: taskID,
+	}
+	var resp KillTaskResponse
+	LogInfo(true, "Making KillTask call to %s for task %s", address, taskID)
+	err := makeRPCCall(address, "KillTask", req, &resp, server)
+	return &resp, err
+}
+
+// CallReportMetrics makes an RPC call to report metrics to the leader
+func CallReportMetrics(address string, report *NodeMetricsReport, server *Server) (*ReportMetricsResponse, error) {
+	req := &ReportMetricsRequest{
+		Report: report,
+	}
+	var resp ReportMetricsResponse
+	LogInfo(false, "Making ReportMetrics call to leader %s from node %s", address, report.NodeID)
+	err := makeRPCCall(address, "ReportMetrics", req, &resp, server)
+	return &resp, err
+}

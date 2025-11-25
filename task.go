@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"sync"
 	"time"
 )
@@ -26,9 +25,6 @@ const (
 	TaskStopped
 )
 
-// ProcessFunc is a function that processes a tuple and returns output tuples
-type ProcessFunc func(*Tuple) ([]*Tuple, error)
-
 // Task represents a single task in the streaming topology
 type Task struct {
 	TaskID        string            `json:"task_id"`        // Unique task identifier
@@ -37,13 +33,9 @@ type Task struct {
 	Address       string            `json:"address"`        // Full address (host:port) where this task listens
 	InputTasks    map[string]string `json:"input_tasks"`    // Upstream taskID -> address (for ACKs)
 	OutputTargets map[string]string `json:"output_targets"` // Downstream taskID -> address
-	InFlight      map[string]*Tuple `json:"-"`              // Map of tuple ID to tuple for exactly-once tracking (not serialized)
-	ProcessFunc   ProcessFunc       `json:"-"`              // Function to process tuples (not serialized)
 	HydfsLogPath  string            `json:"hydfs_log_path"` // Path to HyDFS log file
 	ExactlyOnce   bool              `json:"exactly_once"`   // Enable exactly-once semantics
 	AutoscaleMode bool              `json:"autoscale_mode"` // Enable autoscaling for this task
-	Process       *os.Process       `json:"-"`              // Process running the task listener (not serialized)
-	PID           int               `json:"-"`              // Process ID of the task listener (not serialized)
 	Mutex         sync.Mutex        `json:"-"`              // Mutex for thread-safe access (not serialized)
 }
 
@@ -54,7 +46,6 @@ func NewTask(taskID string, stage int) *Task {
 		Stage:         stage,
 		InputTasks:    make(map[string]string),
 		OutputTargets: make(map[string]string),
-		InFlight:      make(map[string]*Tuple),
 		ExactlyOnce:   false,
 		AutoscaleMode: false,
 	}
@@ -72,11 +63,4 @@ func (t *Task) AddOutputTarget(taskID string, address string) {
 	t.Mutex.Lock()
 	defer t.Mutex.Unlock()
 	t.OutputTargets[taskID] = address
-}
-
-// SetProcessFunc sets the processing function for this task
-func (t *Task) SetProcessFunc(fn ProcessFunc) {
-	t.Mutex.Lock()
-	defer t.Mutex.Unlock()
-	t.ProcessFunc = fn
 }

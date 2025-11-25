@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"syscall"
+	"time"
 )
 
 // TaskMetrics represents metrics for a task
@@ -21,7 +23,6 @@ type TaskMetrics struct {
 	TuplesProcessed int64
 	TuplesSent      int64
 	TuplesReceived  int64
-	Latency         float64 // Average processing latency in ms
 	Throughput      float64 // Tuples per second
 }
 
@@ -31,7 +32,6 @@ type TaskInfo struct {
 	Task           *Task               // Reference to the task
 	PID            int                 // Process ID of the command process
 	Process        *os.Process         // Process handle
-	TaskDir        string              // Task directory path
 	Stdin          io.WriteCloser      // Stdin pipe writer for sending tuples to the process
 	Stdout         io.ReadCloser       // Stdout pipe reader for reading tuples from the process
 	ExactlyOnceMgr *ExactlyOnceManager // Exactly-once semantics manager
@@ -39,19 +39,16 @@ type TaskInfo struct {
 
 // NodeManager manages all tasks running on a single node
 type NodeManager struct {
-	NodeID          string                  // Node identifier
-	TaskInfos       map[string]*TaskInfo    // Map of task ID to TaskInfo
-	TaskStatus      map[string]TaskStatus   // Map of task ID to TaskStatus
-	Metrics         map[string]*TaskMetrics // Map of task ID to TaskMetrics
-	WALFiles        map[string]*os.File     // Map of task ID to WAL file handle (for exactly-once)
-	CheckpointPaths map[string]string       // Map of task ID to checkpoint file path
-	StateDirs       map[string]string       // Map of task ID to state directory path
-	LeaderConn      interface{}             // gRPC client connection to leader (will be *grpc.ClientConn later)
-	server          *Server                 // Reference to the server
-	currentJobSpec  *JobSpec                // Current job spec (set during InitializeTasks)
-	sourceDir       string                  // Source directory for source tasks
-	inputRate       int                     // Input rate (tuples per second)
-	mu              sync.RWMutex            // Mutex for thread-safe access
+	NodeID         string                  // Node identifier
+	TaskInfos      map[string]*TaskInfo    // Map of task ID to TaskInfo
+	TaskStatus     map[string]TaskStatus   // Map of task ID to TaskStatus
+	Metrics        map[string]*TaskMetrics // Map of task ID to TaskMetrics
+	WALFiles       map[string]*os.File     // Map of task ID to WAL file handle (for exactly-once)
+	server         *Server                 // Reference to the server
+	currentJobSpec *JobSpec                // Current job spec (set during InitializeTasks)
+	inputRate      int                     // Input rate (tuples per second)
+	leaderAddress  string                  // Leader address for sending metrics
+	mu             sync.RWMutex            // Mutex for thread-safe access
 }
 
 // NewNodeManager creates a new node manager instance
@@ -66,57 +63,73 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 		}
 	}
 
-	return &NodeManager{
-		NodeID:          calculatedNodeID,
-		TaskInfos:       make(map[string]*TaskInfo),
-		TaskStatus:      make(map[string]TaskStatus),
-		Metrics:         make(map[string]*TaskMetrics),
-		WALFiles:        make(map[string]*os.File),
-		CheckpointPaths: make(map[string]string),
-		StateDirs:       make(map[string]string),
-		LeaderConn:      nil,
-		server:          server,
+	nm := &NodeManager{
+		NodeID:     calculatedNodeID,
+		TaskInfos:  make(map[string]*TaskInfo),
+		TaskStatus: make(map[string]TaskStatus),
+		Metrics:    make(map[string]*TaskMetrics),
+		WALFiles:   make(map[string]*os.File),
+		server:     server,
 	}
+	// Start monitor goroutine
+	go nm.startMonitor()
+	return nm
 }
 
 // InitializeTasks initializes tasks on this node based on topology and assignments (RPC entry point)
 func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[string]string, jobSpec *JobSpec, sourceDir string, inputRate int) error {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
+	// Update leader address from jobSpec if available
+	if nm.leaderAddress == "" && jobSpec != nil && jobSpec.SourceAddress != "" {
+		// Extract leader address from SourceAddress (remove port+2000 if present, use base port)
+		nm.leaderAddress = jobSpec.SourceAddress
+		LogInfo(true, "NodeManager: Set leader address to %s from job spec", nm.leaderAddress)
+	} else if nm.leaderAddress == "" && nm.server != nil && nm.server.IsIntroducer {
+		nm.leaderAddress = nm.server.Addr
+		LogInfo(true, "NodeManager: Set leader address to %s (this node is introducer)", nm.leaderAddress)
+	}
 
 	LogInfo(true, "NodeManager: Initializing tasks from topology on node %s", nm.NodeID)
-
-	// Store JobSpec and source info for use in initializeTask and StartStreaming
-	nm.currentJobSpec = jobSpec
-	nm.sourceDir = sourceDir
-	nm.inputRate = inputRate
 
 	// Find all tasks whose address matches this node's NodeID (address:port+2000)
 	for taskID, task := range topology.Tasks {
 		// Check if task's address matches this node's NodeID
 		if task.Address == nm.NodeID {
-			// Initialize this task (create directories, WAL, checkpoint, start process)
-			// Full task context is saved to config file, not stored in NodeManager
-			taskInfo, err := nm.initializeTask(task, sourceDir, inputRate)
+			// Use InitializeTask to initialize each task (reuses common logic)
+			err := nm.InitializeTask(task, jobSpec, sourceDir, inputRate)
 			if err != nil {
 				return fmt.Errorf("failed to initialize task %s: %w", taskID, err)
 			}
-
-			nm.TaskInfos[taskID] = taskInfo
-			nm.TaskStatus[taskID] = TaskRunning
-			LogInfo(true, "NodeManager: Initialized task %s (stage: %d, PID: %d, Address: %s)", taskID, task.Stage, taskInfo.PID, task.Address)
 		}
 	}
 
 	return nil
 }
 
-// initializeTask performs per-task initialization:
-// Initialize a task by starting its command process
-// All tasks are processing stages (stages 1 to NStages)
-// Leader streams data directly to stage 1 tasks
-// Returns TaskInfo with task reference and process info
-func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate int) (*TaskInfo, error) {
+// InitializeTask initializes a single task on this node (public method for RPC)
+// This is used when adding a new task to an existing job or when initializing multiple tasks
+func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir string, inputRate int) error {
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+
+	LogInfo(true, "NodeManager: Initializing task %s on node %s", task.TaskID, nm.NodeID)
+
+	// Check if task's address matches this node's NodeID
+	if task.Address != nm.NodeID {
+		return fmt.Errorf("task address %s does not match this node's NodeID %s", task.Address, nm.NodeID)
+	}
+
+	// Update currentJobSpec if provided
+	if jobSpec != nil {
+		nm.currentJobSpec = jobSpec
+		nm.sourceDir = sourceDir
+		nm.inputRate = inputRate
+	}
+
+	// Check if task already exists
+	if _, exists := nm.TaskInfos[task.TaskID]; exists {
+		return fmt.Errorf("task %s already exists on this node", task.TaskID)
+	}
+
 	// All tasks are processing stages (stages 1 to NStages)
 	// Get StageOp for the task's stage
 	// StageOps[0] maps to stage 1, StageOps[1] maps to stage 2, etc.
@@ -129,13 +142,13 @@ func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate in
 	}
 
 	if stageOp == nil {
-		return nil, fmt.Errorf("failed to get StageOp for task %s (stage %d) - JobSpec may not be set or stage out of bounds", task.TaskID, task.Stage)
+		return fmt.Errorf("failed to get StageOp for task %s (stage %d) - JobSpec may not be set or stage out of bounds", task.TaskID, task.Stage)
 	}
 
 	// Start command process (executable from StageOp)
 	process, pid, stdinPipe, stdoutPipe, err := nm.startCommandProcess(task, stageOp, sourceDir, inputRate)
 	if err != nil {
-		return nil, fmt.Errorf("failed to start command process for task %s: %w", task.TaskID, err)
+		return fmt.Errorf("failed to start command process for task %s: %w", task.TaskID, err)
 	}
 
 	// Determine if this is final stage
@@ -146,7 +159,6 @@ func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate in
 		Task:           task,
 		PID:            pid,
 		Process:        process,
-		TaskDir:        "", // Not needed for now
 		Stdin:          stdinPipe,
 		Stdout:         stdoutPipe,
 		ExactlyOnceMgr: exactlyOnceMgr,
@@ -156,9 +168,168 @@ func (nm *NodeManager) initializeTask(task *Task, sourceDir string, inputRate in
 	// Start reading output from the command process
 	go nm.readTaskOutput(task, taskInfo)
 
-	LogInfo(true, "NodeManager: Task %s command process started PID=%d (stage: %d, exe: %s, args: %v)", task.TaskID, pid, task.Stage, stageOp.Exe, stageOp.Args)
+	// Register the task
+	nm.TaskInfos[task.TaskID] = taskInfo
+	nm.TaskStatus[task.TaskID] = TaskRunning
 
-	return taskInfo, nil
+	LogInfo(true, "NodeManager: Successfully initialized task %s (stage: %d, PID: %d, Address: %s, exe: %s, args: %v)", task.TaskID, task.Stage, pid, task.Address, stageOp.Exe, stageOp.Args)
+
+	return nil
+}
+
+// UpdateTopology updates the topology on this node
+// This updates existing tasks' InputTasks and OutputTargets, and adds new tasks if needed
+func (nm *NodeManager) UpdateTopology(topology *Topology) error {
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+
+	LogInfo(true, "NodeManager: Updating topology for job %s on node %s", topology.JobID, nm.NodeID)
+
+	// Update tasks that belong to this node
+	for taskID, updatedTask := range topology.Tasks {
+		// Only update tasks that belong to this node
+		if updatedTask.Address != nm.NodeID {
+			continue
+		}
+
+		// Check if task already exists
+		if taskInfo, exists := nm.TaskInfos[taskID]; exists {
+			// Task exists - update its InputTasks and OutputTargets
+			taskInfo.Task.Mutex.Lock()
+			taskInfo.Task.InputTasks = make(map[string]string)
+			taskInfo.Task.OutputTargets = make(map[string]string)
+
+			// Copy updated InputTasks
+			for inputTaskID, inputAddr := range updatedTask.InputTasks {
+				taskInfo.Task.InputTasks[inputTaskID] = inputAddr
+			}
+
+			// Copy updated OutputTargets
+			for outputTaskID, outputAddr := range updatedTask.OutputTargets {
+				taskInfo.Task.OutputTargets[outputTaskID] = outputAddr
+			}
+
+			taskInfo.Task.Mutex.Unlock()
+
+			LogInfo(true, "NodeManager: Updated task %s InputTasks=%d, OutputTargets=%d", taskID, len(taskInfo.Task.InputTasks), len(taskInfo.Task.OutputTargets))
+		} else {
+			// Task doesn't exist - this is a new task that should be initialized
+			// But we don't initialize it here - that should be done via AddTask RPC
+			LogInfo(true, "NodeManager: Task %s in topology but not initialized on this node (use AddTask to initialize)", taskID)
+		}
+	}
+
+	LogInfo(true, "NodeManager: Topology update completed for job %s", topology.JobID)
+	return nil
+}
+
+// KillTaskProcess kills the process associated with a task by taskID
+// This only kills the process and does not update task status or clean up resources
+func (nm *NodeManager) KillTaskProcess(taskID string) error {
+	nm.mu.RLock()
+	taskInfo, exists := nm.TaskInfos[taskID]
+	nm.mu.RUnlock()
+
+	if !exists {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+
+	if taskInfo.Process == nil {
+		return fmt.Errorf("task %s has no associated process", taskID)
+	}
+
+	LogInfo(true, "NodeManager: Killing process for task %s (PID: %d)", taskID, taskInfo.PID)
+
+	// Kill the process
+	err := taskInfo.Process.Kill()
+	if err != nil {
+		return fmt.Errorf("failed to kill process for task %s (PID: %d): %w", taskID, taskInfo.PID, err)
+	}
+
+	LogInfo(true, "NodeManager: Successfully killed process for task %s (PID: %d)", taskID, taskInfo.PID)
+	return nil
+}
+
+// startMonitor starts a goroutine that periodically collects metrics and task status
+// and sends them to the leader
+func (nm *NodeManager) startMonitor() {
+	// Monitor interval: collect and send metrics every 5 seconds
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		nm.collectAndSendMetrics()
+	}
+}
+
+// isProcessAlive checks if a process is still alive by sending signal 0
+// Signal 0 is a no-op signal used to check if process exists without affecting it
+func (nm *NodeManager) isProcessAlive(process *os.Process) bool {
+	if process == nil {
+		return false
+	}
+	// Send signal 0 to check if process exists
+	// If process is dead, this will return an error
+	err := process.Signal(syscall.Signal(0))
+	if err != nil {
+		// Process is likely dead (os.ErrProcessDone or similar)
+		return false
+	}
+	return true
+}
+
+// collectAndSendMetrics collects current metrics and task status, then sends to leader
+func (nm *NodeManager) collectAndSendMetrics() {
+	if nm.leaderAddress == "" {
+		// Leader address not set yet, skip this cycle
+		return
+	}
+
+	nm.mu.Lock()
+	// Check process status for all tasks and update TaskStatus accordingly
+	for taskID, taskInfo := range nm.TaskInfos {
+		alive := nm.isProcessAlive(taskInfo.Process)
+		if !alive && nm.TaskStatus[taskID] == TaskRunning {
+			// Process died but status was still running - update to failed
+			nm.TaskStatus[taskID] = TaskFailed
+			LogInfo(true, "NodeManager: Task %s process (PID: %d) is dead, updating status to Failed", taskID, taskInfo.PID)
+		}
+	}
+
+	// Collect task metrics
+	taskMetrics := make([]*TaskMetrics, 0, len(nm.Metrics))
+	for _, metrics := range nm.Metrics {
+		// Create a copy to avoid race conditions
+		metricsCopy := *metrics
+		taskMetrics = append(taskMetrics, &metricsCopy)
+	}
+
+	// Collect task status
+	taskStatus := make([]*TaskStatusReport, 0, len(nm.TaskStatus))
+	for taskID, status := range nm.TaskStatus {
+		taskStatus = append(taskStatus, &TaskStatusReport{
+			TaskID: taskID,
+			Status: status,
+		})
+	}
+	nm.mu.Unlock()
+
+	// Create report
+	report := &NodeMetricsReport{
+		NodeID:      nm.NodeID,
+		TaskMetrics: taskMetrics,
+		TaskStatus:  taskStatus,
+	}
+
+	// Send to leader via RPC
+	if nm.server != nil {
+		_, err := CallReportMetrics(nm.leaderAddress, report, nm.server)
+		if err != nil {
+			LogError(true, "NodeManager: Failed to send metrics to leader %s: %v", nm.leaderAddress, err)
+		} else {
+			LogInfo(false, "NodeManager: Sent metrics to leader (tasks: %d, metrics: %d)", len(taskStatus), len(taskMetrics))
+		}
+	}
 }
 
 // startCommandProcess creates a separate process to run the task's executable command
@@ -233,22 +404,6 @@ func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceD
 	return process, pid, stdinPipe, stdoutPipe, nil
 }
 
-// TaskConfig represents the serializable task configuration
-type TaskConfig struct {
-	TaskID        string            `json:"task_id"`
-	Stage         int               `json:"stage"`
-	NodeID        string            `json:"node_id"`
-	Port          int               `json:"port"`
-	InputTasks    map[string]string `json:"input_tasks"`    // Upstream taskID -> "Node:Port"
-	OutputTargets map[string]string `json:"output_targets"` // Downstream taskID -> "Node:Port"
-	HydfsLogPath  string            `json:"hydfs_log_path"`
-	ExactlyOnce   bool              `json:"exactly_once"`
-	AutoscaleMode bool              `json:"autoscale_mode"`
-	TaskDir       string            `json:"task_dir"`
-	SourceDir     string            `json:"source_dir"` // HyDFS source directory (for stage 0)
-	InputRate     int               `json:"input_rate"` // Tuples per second (for rate limiting)
-}
-
 // getTaskDirectory returns the directory path for a task
 func (nm *NodeManager) getTaskDirectory(taskID string) string {
 	// Use server's LocalDirectory as base, create tasks subdirectory
@@ -258,42 +413,6 @@ func (nm *NodeManager) getTaskDirectory(taskID string) string {
 		baseDir = "./localdirectory"
 	}
 	return filepath.Join(baseDir, "tasks", taskID)
-}
-
-// UpdateTaskStatus updates the status of a task
-func (nm *NodeManager) UpdateTaskStatus(taskID string, status TaskStatus) {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
-
-	if _, exists := nm.TaskInfos[taskID]; !exists {
-		LogError(true, "NodeManager: Task %s not found for status update", taskID)
-		return
-	}
-
-	nm.TaskStatus[taskID] = status
-	LogInfo(true, "NodeManager: Updated task %s status to %d", taskID, status)
-}
-
-// SendMetricsToLeader sends task metrics to the leader
-func (nm *NodeManager) SendMetricsToLeader() error {
-	nm.mu.RLock()
-	defer nm.mu.RUnlock()
-
-	// TODO: Implement metrics reporting to leader via gRPC
-	LogInfo(true, "NodeManager: Sending metrics to leader for %d tasks", len(nm.Metrics))
-
-	return nil
-}
-
-// UpdateRouting updates routing information for tasks based on topology changes
-func (nm *NodeManager) UpdateRouting(topology *Topology) error {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
-
-	// TODO: Update OutputTargets for all tasks based on new topology
-	LogInfo(true, "NodeManager: Updating routing for tasks based on topology %s", topology.JobID)
-
-	return nil
 }
 
 // GetTaskInfo returns task info by ID
