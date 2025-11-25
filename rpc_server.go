@@ -407,6 +407,46 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		rpcErr = service.SubmitJob(&req, &resp)
 		result = resp
 
+	case "AddTask":
+		var req AddTaskRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp AddTaskResponse
+		rpcErr = service.AddTask(&req, &resp)
+		result = resp
+
+	case "UpdateTopology":
+		var req UpdateTopologyRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp UpdateTopologyResponse
+		rpcErr = service.UpdateTopology(&req, &resp)
+		result = resp
+
+	case "KillTask":
+		var req KillTaskRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp KillTaskResponse
+		rpcErr = service.KillTask(&req, &resp)
+		result = resp
+
+	case "ReportMetrics":
+		var req ReportMetricsRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp ReportMetricsResponse
+		rpcErr = service.ReportMetrics(&req, &resp)
+		result = resp
+
 	default:
 		s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("unknown method: %s", rpcMsg.Method))
 		return
@@ -534,6 +574,127 @@ func (ds *DistributedSystemService) InitializeTasks(req *InitializeTasksRequest,
 	resp.Success = true
 	resp.Message = "Tasks initialized successfully"
 	LogInfo(true, "Successfully initialized tasks for job %s (readiness acknowledged via successful response)", req.JobID)
+	return nil
+}
+
+// AddTask handles RPC call to add a new task to the current job on this node
+func (ds *DistributedSystemService) AddTask(req *AddTaskRequest, resp *AddTaskResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "Server or NodeManager is nil"
+		return nil
+	}
+
+	LogInfo(true, "Received AddTask request for task %s", req.Task.TaskID)
+
+	// Get sourceDir and inputRate from JobSpec
+	sourceDir := ""
+	inputRate := 0
+	if req.JobSpec != nil {
+		sourceDir = req.JobSpec.SourceDir
+		inputRate = req.JobSpec.InputRate
+	}
+
+	// Initialize the task on this node
+	err := ds.server.NodeManager.InitializeTask(req.Task, req.JobSpec, sourceDir, inputRate)
+	if err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("Failed to initialize task: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = fmt.Sprintf("Task %s added and initialized successfully", req.Task.TaskID)
+	LogInfo(true, "Successfully added and initialized task %s", req.Task.TaskID)
+	return nil
+}
+
+// UpdateTopology handles RPC call to update the topology on this node
+func (ds *DistributedSystemService) UpdateTopology(req *UpdateTopologyRequest, resp *UpdateTopologyResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "Server or NodeManager is nil"
+		return nil
+	}
+
+	if req.Topology == nil {
+		resp.Success = false
+		resp.Message = "Topology is nil"
+		return nil
+	}
+
+	LogInfo(true, "Received UpdateTopology request for job %s", req.Topology.JobID)
+
+	err := ds.server.NodeManager.UpdateTopology(req.Topology)
+	if err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("Failed to update topology: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = "Topology updated successfully"
+	LogInfo(true, "Successfully updated topology for job %s", req.Topology.JobID)
+	return nil
+}
+
+// KillTask handles RPC call to kill a task process on this node
+func (ds *DistributedSystemService) KillTask(req *KillTaskRequest, resp *KillTaskResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "Server or NodeManager is nil"
+		return nil
+	}
+
+	if req.TaskID == "" {
+		resp.Success = false
+		resp.Message = "TaskID is empty"
+		return nil
+	}
+
+	LogInfo(true, "Received KillTask request for task %s", req.TaskID)
+
+	err := ds.server.NodeManager.KillTaskProcess(req.TaskID)
+	if err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("Failed to kill task: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = fmt.Sprintf("Task %s process killed successfully", req.TaskID)
+	LogInfo(true, "Successfully killed task %s process", req.TaskID)
+	return nil
+}
+
+// ReportMetrics handles RPC call to receive metrics and task status from nodes
+func (ds *DistributedSystemService) ReportMetrics(req *ReportMetricsRequest, resp *ReportMetricsResponse) error {
+	if ds.server == nil || ds.server.Leader == nil {
+		resp.Success = false
+		resp.Message = "Server or Leader is nil"
+		return nil
+	}
+
+	if req.Report == nil {
+		resp.Success = false
+		resp.Message = "Report is nil"
+		return nil
+	}
+
+	// Only the leader (introducer) can receive metrics
+	if !ds.server.IsIntroducer {
+		resp.Success = false
+		resp.Message = "This node is not the leader"
+		return nil
+	}
+
+	LogInfo(false, "Received metrics report from node %s (tasks: %d, metrics: %d)", req.Report.NodeID, len(req.Report.TaskStatus), len(req.Report.TaskMetrics))
+
+	// Update metrics and status in leader
+	ds.server.Leader.UpdateMetrics(req.Report)
+
+	resp.Success = true
+	resp.Message = "Metrics received successfully"
 	return nil
 }
 

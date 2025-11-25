@@ -144,3 +144,52 @@ type SubmitJobResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
 }
+
+type AddTaskRequest struct {
+	Task        *Task    `json:"task"`         // The new task to add
+	NodeAddress string   `json:"node_address"` // Node address where task should run
+	JobSpec     *JobSpec `json:"job_spec"`     // Job spec for task initialization
+}
+
+type AddTaskResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+type UpdateTopologyRequest struct {
+	Topology *Topology `json:"topology"` // Updated topology
+}
+
+type UpdateTopologyResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+type KillTaskRequest struct {
+	TaskID string `json:"task_id"` // Task ID to kill
+}
+
+type KillTaskResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+type TaskStatusReport struct {
+	TaskID string     `json:"task_id"`
+	Status TaskStatus `json:"status"`
+}
+
+type NodeMetricsReport struct {
+	NodeID      string              `json:"node_id"`      // Node identifier
+	TaskMetrics []*TaskMetrics      `json:"task_metrics"` // Metrics for all tasks on this node
+	TaskStatus  []*TaskStatusReport `json:"task_status"`  // Status for all tasks on this node
+}
+
+type ReportMetricsRequest struct {
+	Report *NodeMetricsReport `json:"report"` // Metrics and status report from node
+}
+
+type ReportMetricsResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}

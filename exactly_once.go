@@ -175,19 +175,6 @@ func (eom *ExactlyOnceManager) RemoveSentTuple(tupleID string) {
 	}
 }
 
-// GetReceivedTuple returns a received tuple by ID
-func (eom *ExactlyOnceManager) GetReceivedTuple(tupleID string) (*ReceivedTuple, bool) {
-	if eom.isSource {
-		return nil, false
-	}
-
-	eom.mu.RLock()
-	defer eom.mu.RUnlock()
-
-	tuple, exists := eom.receivedTuples[tupleID]
-	return tuple, exists
-}
-
 // GetSentTuple returns a sent tuple by ID
 func (eom *ExactlyOnceManager) GetSentTuple(tupleID string) (*SentTuple, bool) {
 	if eom.isFinalStage {
