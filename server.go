@@ -37,6 +37,8 @@ type Server struct {
 	FailedPendingStabilization      map[string]StabilizationStatus
 	NewlyJoinedPendingStabilization map[string]StabilizationStatus
 	stabilizationLock               sync.Mutex
+	NodeManager                     *NodeManager // Manages tasks on this node
+	Leader                          *Leader      // Leader instance (only set if this node is leader)
 }
 
 func (s *Server) ID() string {
@@ -81,7 +83,7 @@ func NewServer(addr, introducerAddr string, isIntroducer bool) *Server {
 		}
 	}
 
-	return &Server{
+	server := &Server{
 		Addr:                            addr,
 		NodeCreationTimestamp:           member.NodeCreationTimestamp,
 		IntroducerAddr:                  introducerAddr,
@@ -92,12 +94,25 @@ func NewServer(addr, introducerAddr string, isIntroducer bool) *Server {
 		BandwidthStats:                  &BandwidthStats{},
 		Hash:                            hashValue,
 		Metadata:                        metadata,
-		FileDirectory:                   "../hydfs/" + vmName,
-		LocalDirectory:                  "../localdirectory/" + vmName,
+		FileDirectory:                   "./hydfs/" + vmName,
+		LocalDirectory:                  "./localdirectory/" + vmName,
 		FailedPendingStabilization:      make(map[string]StabilizationStatus),
 		NewlyJoinedPendingStabilization: make(map[string]StabilizationStatus),
 		stabilizationLock:               sync.Mutex{},
+		NodeManager:                     NewNodeManager(addr, nil), // Will be set after server creation
+		Leader:                          nil,                       // Will be set if introducer
 	}
+
+	// Set server reference in NodeManager
+	server.NodeManager.server = server
+
+	// Initialize Leader if this node is the introducer (assumes introducer is leader)
+	if isIntroducer {
+		server.Leader = NewLeader(server)
+		LogInfo(true, "Initialized Leader on introducer node %s", addr)
+	}
+
+	return server
 }
 
 func (s *Server) Start() error {

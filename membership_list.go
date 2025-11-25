@@ -226,3 +226,18 @@ func (ml *MembershipList) GetSuspectedNodes() []Member {
 	}
 	return suspectedNodes
 }
+
+// GetAliveMembers returns all alive members from the membership list
+// If excludeAddress is not empty, it excludes the member with that address
+func (ml *MembershipList) GetAliveMembers(excludeAddress string) []Member {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+
+	var aliveMembers []Member
+	for _, member := range ml.nodes {
+		if member.IsAlive() && member.Address != excludeAddress {
+			aliveMembers = append(aliveMembers, member)
+		}
+	}
+	return aliveMembers
+}

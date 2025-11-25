@@ -197,7 +197,7 @@ func (s *Server) StartRPCServer() error {
 		LogError(true, "Failed to clear hydfs folder: %v", err)
 		// Continue anyway - this is not a fatal error
 	}
-
+	go s.startRainstormListener() // Start TCP RPC server on port+2000
 	go s.listenForMessages(conn)
 	go s.sendTimelyMessagesAsPerProtocol(gossipOrSwimPingInterval)
 	go s.increaseHeartbeat(heartbeatInterval)
@@ -205,8 +205,8 @@ func (s *Server) StartRPCServer() error {
 	// go s.monitorBandwidth()
 	go s.startCLI(cmdChan)
 	go s.StartHyDFSGRPCServer()
-	go s.garbageCollectorProcess(garbageCollectorInterval)
-	go s.mergeMetadataProcess(mergeInterval)
+	// go s.garbageCollectorProcess(garbageCollectorInterval)
+	// go s.mergeMetadataProcess(mergeInterval)
 
 	// main loop processes commands
 	for cmd := range cmdChan {
@@ -387,6 +387,26 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		rpcErr = service.ExecuteCommand(&req, &resp)
 		result = resp
 
+	case "InitializeTasks":
+		var req InitializeTasksRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp InitializeTasksResponse
+		rpcErr = service.InitializeTasks(&req, &resp)
+		result = resp
+
+	case "SubmitJob":
+		var req SubmitJobRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp SubmitJobResponse
+		rpcErr = service.SubmitJob(&req, &resp)
+		result = resp
+
 	default:
 		s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("unknown method: %s", rpcMsg.Method))
 		return
@@ -491,5 +511,58 @@ func (ds *DistributedSystemService) ExecuteCommand(req *ExecuteCommandRequest, r
 	go ds.server.handleCommand(req.Command) // Run asynchronously
 	resp.Success = true
 	resp.Message = fmt.Sprintf("Command '%s' sent for execution", req.Command)
+	return nil
+}
+
+// InitializeTasks handles RPC call to initialize tasks on this node
+func (ds *DistributedSystemService) InitializeTasks(req *InitializeTasksRequest, resp *InitializeTasksResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "Server or NodeManager is nil"
+		return nil
+	}
+
+	LogInfo(true, "Received InitializeTasks request for job %s", req.JobID)
+
+	err := ds.server.NodeManager.InitializeTasks(req.Topology, req.Assignments, req.JobSpec, req.SourceDir, req.InputRate)
+	if err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("Failed to initialize tasks: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = "Tasks initialized successfully"
+	LogInfo(true, "Successfully initialized tasks for job %s (readiness acknowledged via successful response)", req.JobID)
+	return nil
+}
+
+// SubmitJob handles RPC call to submit a job to the leader
+func (ds *DistributedSystemService) SubmitJob(req *SubmitJobRequest, resp *SubmitJobResponse) error {
+	if ds.server == nil {
+		resp.Success = false
+		resp.Message = "Server is nil"
+		return nil
+	}
+
+	// Only the leader (introducer) can handle job submission
+	if !ds.server.IsIntroducer || ds.server.Leader == nil {
+		resp.Success = false
+		resp.Message = "This node is not the leader"
+		return nil
+	}
+
+	LogInfo(true, "Received SubmitJob request with %d stages, %d tasks per stage", req.JobSpec.NStages, req.JobSpec.TasksPerStage)
+
+	err := ds.server.Leader.SubmitJob(req.JobSpec)
+	if err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("Failed to submit job: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = "Job submitted successfully"
+	LogInfo(true, "Job submitted successfully")
 	return nil
 }

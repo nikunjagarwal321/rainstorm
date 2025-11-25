@@ -110,3 +110,37 @@ type ExecuteCommandResponse struct {
 	Success bool
 	Message string
 }
+
+// Streaming RPC types
+
+type InitializeTasksRequest struct {
+	JobID       string            `json:"job_id"`
+	Topology    *Topology         `json:"topology"`
+	Assignments map[string]string `json:"assignments"` // task ID -> node address
+	JobSpec     *JobSpec          `json:"job_spec"`    // JobSpec with StageOps for task initialization
+	SourceDir   string            `json:"source_dir"`  // HyDFS source directory (from JobSpec)
+	InputRate   int               `json:"input_rate"`  // Tuples per second (from JobSpec)
+}
+
+type InitializeTasksResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+type StartStreamingRequest struct {
+	JobID string `json:"job_id"`
+}
+
+type StartStreamingResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+type SubmitJobRequest struct {
+	JobSpec *JobSpec `json:"job_spec"`
+}
+
+type SubmitJobResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}

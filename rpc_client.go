@@ -193,3 +193,30 @@ func (s *Server) fetchMetadataFromNode(node Member, start, end big.Int) *Metadat
 	}
 	return meta.Metadata
 }
+
+// CallInitializeTasks makes an RPC call to initialize tasks on a remote node
+func CallInitializeTasks(address string, jobID string, topology *Topology, assignments map[string]string, jobSpec *JobSpec, sourceDir string, inputRate int, server *Server) (*InitializeTasksResponse, error) {
+	req := &InitializeTasksRequest{
+		JobID:       jobID,
+		Topology:    topology,
+		Assignments: assignments,
+		JobSpec:     jobSpec,
+		SourceDir:   sourceDir,
+		InputRate:   inputRate,
+	}
+	var resp InitializeTasksResponse
+	LogInfo(true, "Making InitializeTasks call")
+
+	err := makeRPCCall(address, "InitializeTasks", req, &resp, server)
+	return &resp, err
+}
+
+// CallSubmitJob makes an RPC call to submit a job to the leader
+func CallSubmitJob(address string, jobSpec *JobSpec, server *Server) (*SubmitJobResponse, error) {
+	req := &SubmitJobRequest{
+		JobSpec: jobSpec,
+	}
+	var resp SubmitJobResponse
+	err := makeRPCCall(address, "SubmitJob", req, &resp, server)
+	return &resp, err
+}
