@@ -121,7 +121,6 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 	// Update currentJobSpec if provided
 	if jobSpec != nil {
 		nm.currentJobSpec = jobSpec
-		nm.sourceDir = sourceDir
 		nm.inputRate = inputRate
 	}
 
