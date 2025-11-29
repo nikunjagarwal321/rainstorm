@@ -140,6 +140,9 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 		return nil, fmt.Errorf("task %s is not running (status: %d)", tuple.TaskID, taskStatus)
 	}
 
+	// Update per-task received tuple metrics
+	s.NodeManager.incrementTaskMetrics(tuple.TaskID, false, false, true)
+
 	// Exactly-once semantics: Store in received_tuples (if not source)
 	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
 		// Check for duplicate

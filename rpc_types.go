@@ -193,3 +193,22 @@ type ReportMetricsResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
 }
+
+// TaskProcessInfo represents basic runtime information about a task process on a node.
+type TaskProcessInfo struct {
+	TaskID string `json:"task_id"` // Task identifier
+	PID    int    `json:"pid"`     // OS process ID
+	Stage  int    `json:"stage"`   // Stage number
+	OpExe  string `json:"op_exe"`  // Executable used for this stage
+	VM     string `json:"vm"`      // VM name (e.g., vm1, vm2)
+}
+
+// ListTasksRequest is sent to a node to request information about all local tasks.
+type ListTasksRequest struct{}
+
+// ListTasksResponse contains task process information for a node.
+type ListTasksResponse struct {
+	Success bool               `json:"success"`
+	Message string             `json:"message"`
+	Tasks   []*TaskProcessInfo `json:"tasks"`
+}

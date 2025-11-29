@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
 )
+
+const metricsCollectionInterval = 1 * time.Second
 
 // TaskMetrics represents metrics for a task
 type TaskMetrics struct {
@@ -24,6 +27,13 @@ type TaskMetrics struct {
 	TuplesSent      int64
 	TuplesReceived  int64
 	Throughput      float64 // Tuples per second
+}
+
+// metricsHistory holds previous metrics snapshot data used to compute throughput.
+type metricsHistory struct {
+	LastProcessed int64
+	LastReceived  int64
+	LastReported  time.Time
 }
 
 // TaskInfo represents task information needed by NodeManager for management
@@ -39,16 +49,45 @@ type TaskInfo struct {
 
 // NodeManager manages all tasks running on a single node
 type NodeManager struct {
-	NodeID         string                  // Node identifier
-	TaskInfos      map[string]*TaskInfo    // Map of task ID to TaskInfo
-	TaskStatus     map[string]TaskStatus   // Map of task ID to TaskStatus
-	Metrics        map[string]*TaskMetrics // Map of task ID to TaskMetrics
-	WALFiles       map[string]*os.File     // Map of task ID to WAL file handle (for exactly-once)
-	server         *Server                 // Reference to the server
-	currentJobSpec *JobSpec                // Current job spec (set during InitializeTasks)
-	inputRate      int                     // Input rate (tuples per second)
-	leaderAddress  string                  // Leader address for sending metrics
-	mu             sync.RWMutex            // Mutex for thread-safe access
+	NodeID         string                    // Node identifier
+	TaskInfos      map[string]*TaskInfo      // Map of task ID to TaskInfo
+	TaskStatus     map[string]TaskStatus     // Map of task ID to TaskStatus
+	Metrics        map[string]*TaskMetrics   // Map of task ID to TaskMetrics
+	WALFiles       map[string]*os.File       // Map of task ID to WAL file handle (for exactly-once)
+	server         *Server                   // Reference to the server
+	currentJobSpec *JobSpec                  // Current job spec (set during InitializeTasks)
+	inputRate      int                       // Input rate (tuples per second)
+	leaderAddress  string                    // Leader address for sending metrics
+	metricsHistory map[string]metricsHistory // Internal history for throughput calculations
+	mu             sync.RWMutex              // Mutex for thread-safe access
+}
+
+// incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
+func (nm *NodeManager) incrementTaskMetrics(taskID string, incProcessed, incSent, incReceived bool) {
+	if taskID == "" {
+		return
+	}
+
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+
+	metrics, exists := nm.Metrics[taskID]
+	if !exists {
+		metrics = &TaskMetrics{TaskID: taskID}
+		nm.Metrics[taskID] = metrics
+	}
+
+	if incProcessed {
+		metrics.TuplesProcessed++
+	}
+
+	if incSent {
+		metrics.TuplesSent++
+	}
+
+	if incReceived {
+		metrics.TuplesReceived++
+	}
 }
 
 // NewNodeManager creates a new node manager instance
@@ -64,12 +103,13 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 	}
 
 	nm := &NodeManager{
-		NodeID:     calculatedNodeID,
-		TaskInfos:  make(map[string]*TaskInfo),
-		TaskStatus: make(map[string]TaskStatus),
-		Metrics:    make(map[string]*TaskMetrics),
-		WALFiles:   make(map[string]*os.File),
-		server:     server,
+		NodeID:         calculatedNodeID,
+		TaskInfos:      make(map[string]*TaskInfo),
+		TaskStatus:     make(map[string]TaskStatus),
+		Metrics:        make(map[string]*TaskMetrics),
+		WALFiles:       make(map[string]*os.File),
+		server:         server,
+		metricsHistory: make(map[string]metricsHistory),
 	}
 	// Start monitor goroutine
 	go nm.startMonitor()
@@ -222,18 +262,19 @@ func (nm *NodeManager) UpdateTopology(topology *Topology) error {
 	return nil
 }
 
-// KillTaskProcess kills the process associated with a task by taskID
-// This only kills the process and does not update task status or clean up resources
+// KillTaskProcess kills the process associated with a task by taskID and
+// removes its in-memory state (TaskInfos, Metrics, TaskStatus, WALFiles).
 func (nm *NodeManager) KillTaskProcess(taskID string) error {
-	nm.mu.RLock()
+	nm.mu.Lock()
 	taskInfo, exists := nm.TaskInfos[taskID]
-	nm.mu.RUnlock()
 
 	if !exists {
+		nm.mu.Unlock()
 		return fmt.Errorf("task %s not found", taskID)
 	}
 
 	if taskInfo.Process == nil {
+		nm.mu.Unlock()
 		return fmt.Errorf("task %s has no associated process", taskID)
 	}
 
@@ -242,8 +283,21 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 	// Kill the process
 	err := taskInfo.Process.Kill()
 	if err != nil {
+		nm.mu.Unlock()
 		return fmt.Errorf("failed to kill process for task %s (PID: %d): %w", taskID, taskInfo.PID, err)
 	}
+
+	// Clean up in-memory state for this task.
+	delete(nm.TaskInfos, taskID)
+	delete(nm.Metrics, taskID)
+	delete(nm.TaskStatus, taskID)
+	if wal, ok := nm.WALFiles[taskID]; ok && wal != nil {
+		if cerr := wal.Close(); cerr != nil {
+			LogError(true, "NodeManager: Failed to close WAL file for task %s: %v", taskID, cerr)
+		}
+		delete(nm.WALFiles, taskID)
+	}
+	nm.mu.Unlock()
 
 	LogInfo(true, "NodeManager: Successfully killed process for task %s (PID: %d)", taskID, taskInfo.PID)
 	return nil
@@ -253,7 +307,7 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 // and sends them to the leader
 func (nm *NodeManager) startMonitor() {
 	// Monitor interval: collect and send metrics every 5 seconds
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(metricsCollectionInterval)
 	defer ticker.Stop()
 
 	for range ticker.C {
@@ -267,6 +321,12 @@ func (nm *NodeManager) isProcessAlive(process *os.Process) bool {
 	if process == nil {
 		return false
 	}
+
+	// On Windows, os.Process.Signal is not supported; assume alive here and rely on other signals/logs
+	if runtime.GOOS == "windows" {
+		return true
+	}
+
 	// Send signal 0 to check if process exists
 	// If process is dead, this will return an error
 	err := process.Signal(syscall.Signal(0))
@@ -285,6 +345,8 @@ func (nm *NodeManager) collectAndSendMetrics() {
 	}
 
 	nm.mu.Lock()
+	now := time.Now()
+
 	// Check process status for all tasks and update TaskStatus accordingly
 	for taskID, taskInfo := range nm.TaskInfos {
 		alive := nm.isProcessAlive(taskInfo.Process)
@@ -293,6 +355,40 @@ func (nm *NodeManager) collectAndSendMetrics() {
 			nm.TaskStatus[taskID] = TaskFailed
 			LogInfo(true, "NodeManager: Task %s process (PID: %d) is dead, updating status to Failed", taskID, taskInfo.PID)
 		}
+	}
+
+	// Update throughput for each task based on TuplesReceived delta over time
+	for taskID, metrics := range nm.Metrics {
+		history := nm.metricsHistory[taskID]
+		intervalSeconds := metricsCollectionInterval.Seconds()
+		var delta int64
+
+		if history.LastReported.IsZero() {
+			// First report: treat the cumulative received count as occurring over the default interval
+			delta = metrics.TuplesReceived
+		} else {
+			if elapsed := now.Sub(history.LastReported).Seconds(); elapsed > 0 {
+				intervalSeconds = elapsed
+			}
+			delta = metrics.TuplesReceived - history.LastReceived
+			if delta < 0 {
+				// Guard against counter reset; treat as absolute value since last snapshot
+				delta = metrics.TuplesReceived
+			}
+		}
+
+		if intervalSeconds > 0 {
+			metrics.Throughput = float64(delta) / intervalSeconds
+		} else {
+			metrics.Throughput = 0
+		}
+
+		nm.metricsHistory[taskID] = metricsHistory{
+			LastProcessed: metrics.TuplesProcessed,
+			LastReceived:  metrics.TuplesReceived,
+			LastReported:  now,
+		}
+
 	}
 
 	// Collect task metrics
@@ -422,6 +518,43 @@ func (nm *NodeManager) GetTaskInfo(taskID string) (*TaskInfo, bool) {
 	return taskInfo, exists
 }
 
+// ListTasks returns basic process information for all tasks on this node.
+func (nm *NodeManager) ListTasks() []*TaskProcessInfo {
+	nm.mu.RLock()
+	defer nm.mu.RUnlock()
+
+	var vm string
+	if nm.server != nil && nm.server.LocalDirectory != "" {
+		// LocalDirectory is typically "./localdirectory/vmX"
+		vm = filepath.Base(nm.server.LocalDirectory)
+	}
+
+	results := make([]*TaskProcessInfo, 0, len(nm.TaskInfos))
+	for _, ti := range nm.TaskInfos {
+		if ti == nil || ti.Task == nil {
+			continue
+		}
+		stage := ti.Task.Stage
+		opExe := ""
+		if nm.currentJobSpec != nil {
+			idx := stage - 1
+			if idx >= 0 && idx < len(nm.currentJobSpec.StageOps) {
+				opExe = nm.currentJobSpec.StageOps[idx].Exe
+			}
+		}
+
+		results = append(results, &TaskProcessInfo{
+			TaskID: ti.TaskID,
+			PID:    ti.PID,
+			Stage:  stage,
+			OpExe:  opExe,
+			VM:     vm,
+		})
+	}
+
+	return results
+}
+
 // readTaskOutput reads stdout from the task process, parses tuples, and forwards them to downstream tasks
 // Only called for processing stages (stage > 0), not for source tasks (stage 0)
 func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
@@ -499,6 +632,9 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			}
 		}
 
+		// Increment processed tuple count (one per original input tuple)
+		nm.incrementTaskMetrics(task.TaskID, true, false, false)
+
 		LogInfo(true, "NodeManager: Task %s: Processed %d output tuples for original_id=%s", task.TaskID, outputCount, originalID)
 	}
 
@@ -562,6 +698,9 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 			task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr, err)
 		return
 	}
+
+	// Increment sent tuple count for this task
+	nm.incrementTaskMetrics(task.TaskID, false, true, false)
 
 	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
 		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)

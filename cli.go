@@ -104,6 +104,8 @@ func (s *Server) handleCommand(cmd string) {
 		s.handleGetFromReplica(parts[1], parts[2], parts[3])
 	case "RainStorm":
 		s.handleRainStorm(parts[1:])
+	case "list_tasks":
+		s.handleListTasks()
 	default:
 		ConsolePrintf("Unknown command: %s\n", command)
 	}
@@ -170,6 +172,50 @@ func (s *Server) handleSwitch(protocolStr, suspicionStr string) {
 func printCurrentProtocol() {
 	ConsolePrintf("Current Protocol: %s | Suspicion: %s | Message Drop Rate: %.2f%%\n",
 		Config.Protocol, Config.Suspicion, Config.MessageDropRate*100)
+}
+
+// handleListTasks queries all nodes (via the leader) for running task processes
+// and prints their VM, PID, stage, task ID, and executable.
+func (s *Server) handleListTasks() {
+	// Only the leader has the full assignment map for tasks.
+	if s.Leader == nil {
+		ConsolePrintf("list_tasks can only be run on the leader (introducer).\n")
+		return
+	}
+
+	s.Leader.mu.RLock()
+	assignments := s.Leader.Assignments
+	s.Leader.mu.RUnlock()
+
+	if len(assignments) == 0 {
+		ConsolePrintf("No tasks are currently assigned.\n")
+		return
+	}
+
+	// Build the set of unique node addresses that host tasks.
+	nodeSet := make(map[string]bool)
+	for _, nodeAddr := range assignments {
+		nodeSet[nodeAddr] = true
+	}
+
+	ConsolePrintf("Listing tasks across %d node(s):\n", len(nodeSet))
+
+	for nodeAddr := range nodeSet {
+		resp, err := CallListTasks(nodeAddr, s)
+		if err != nil {
+			ConsolePrintf("  Node %s: RPC error: %v\n", nodeAddr, err)
+			continue
+		}
+		if !resp.Success {
+			ConsolePrintf("  Node %s: error: %s\n", nodeAddr, resp.Message)
+			continue
+		}
+
+		for _, t := range resp.Tasks {
+			ConsolePrintf("  vm=%s node=%s stage=%d task=%s pid=%d exe=%s\n",
+				t.VM, nodeAddr, t.Stage, t.TaskID, t.PID, t.OpExe)
+		}
+	}
 }
 
 // parseMultiAppend parses multiappend command: multiappend HyDFSfilename VM1 ... VMN localfile1 ... localfileN

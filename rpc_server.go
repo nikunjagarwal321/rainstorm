@@ -162,6 +162,21 @@ func (ds *DistributedSystemService) Merge(req *MergeRequest, resp *MergeResponse
 	return nil
 }
 
+// ListTasks returns basic information about all task processes running on this node.
+func (ds *DistributedSystemService) ListTasks(req *ListTasksRequest, resp *ListTasksResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "server or NodeManager not available"
+		return nil
+	}
+
+	tasks := ds.server.NodeManager.ListTasks()
+	resp.Success = true
+	resp.Tasks = tasks
+	resp.Message = fmt.Sprintf("Listed %d tasks", len(tasks))
+	return nil
+}
+
 // StartRPCServer starts the RPC server with UDP transport
 func (s *Server) StartRPCServer() error {
 	addr, err := net.ResolveUDPAddr("udp", s.Addr)
@@ -445,6 +460,16 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		}
 		var resp ReportMetricsResponse
 		rpcErr = service.ReportMetrics(&req, &resp)
+		result = resp
+
+	case "ListTasks":
+		var req ListTasksRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp ListTasksResponse
+		rpcErr = service.ListTasks(&req, &resp)
 		result = resp
 
 	default:
