@@ -192,7 +192,35 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 
 	// Determine if this is final stage
 	isFinalStage := nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages
-	exactlyOnceMgr := NewExactlyOnceManager(false, isFinalStage)
+
+	// Initialize per-task logs and ExactlyOnceManager only if exactly-once is enabled.
+	// Logs are stored under the task directory on this node.
+	var inputLog, outputLog *os.File
+	var exactlyOnceMgr *ExactlyOnceManager = nil
+	if task.ExactlyOnce {
+		taskDir := nm.getTaskDirectory(task.TaskID)
+		if err := os.MkdirAll(taskDir, 0755); err != nil {
+			LogError(true, "NodeManager: Failed to create task directory %s for logs: %v", taskDir, err)
+		} else {
+			inputPath := filepath.Join(taskDir, "input.log")
+			outputPath := filepath.Join(taskDir, "output.log")
+
+			var err1, err2 error
+			// Open logs for read/write so ExactlyOnceManager can restore state by reading
+			// existing records and then append new ones.
+			inputLog, err1 = os.OpenFile(inputPath, os.O_CREATE|os.O_RDWR, 0644)
+			if err1 != nil {
+				LogError(true, "NodeManager: Failed to open input log %s: %v", inputPath, err1)
+			}
+
+			outputLog, err2 = os.OpenFile(outputPath, os.O_CREATE|os.O_RDWR, 0644)
+			if err2 != nil {
+				LogError(true, "NodeManager: Failed to open output log %s: %v", outputPath, err2)
+			}
+		}
+
+		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, inputLog, outputLog)
+	}
 	taskInfo := &TaskInfo{
 		TaskID:         task.TaskID,
 		Task:           task,
@@ -290,7 +318,7 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 	// Clean up in-memory state for this task.
 	delete(nm.TaskInfos, taskID)
 	delete(nm.Metrics, taskID)
-	delete(nm.TaskStatus, taskID)
+	nm.TaskStatus[taskID] = TaskStopped
 	if wal, ok := nm.WALFiles[taskID]; ok && wal != nil {
 		if cerr := wal.Close(); cerr != nil {
 			LogError(true, "NodeManager: Failed to close WAL file for task %s: %v", taskID, cerr)
@@ -306,7 +334,7 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 // startMonitor starts a goroutine that periodically collects metrics and task status
 // and sends them to the leader
 func (nm *NodeManager) startMonitor() {
-	// Monitor interval: collect and send metrics every 5 seconds
+	// Monitor interval: collect and send metrics every metricsCollectionInterval
 	ticker := time.NewTicker(metricsCollectionInterval)
 	defer ticker.Stop()
 
