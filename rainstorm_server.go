@@ -140,6 +140,9 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 		return nil, fmt.Errorf("task %s is not running (status: %d)", tuple.TaskID, taskStatus)
 	}
 
+	// Update per-task received tuple metrics
+	s.NodeManager.incrementTaskMetrics(tuple.TaskID, false, false, true)
+
 	// Exactly-once semantics: Store in received_tuples (if not source)
 	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
 		// Check for duplicate
@@ -153,6 +156,11 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 				"message": "Duplicate tuple - ACK sent",
 			}, nil
 		}
+	}
+
+	// Send ACK to sender (if exactly-once is enabled and not from leader)
+	if task.ExactlyOnce && tuple.SenderID != "" && tuple.SenderID != "leader" {
+		s.sendACKForTuple(&tuple, task)
 	}
 
 	// Write tuple to the task's stdin pipe
@@ -172,11 +180,6 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 	}
 
 	LogInfo(true, "Rainstorm: Routed tuple ID=%s to task %s (PID=%d)", tuple.ID, tuple.TaskID, taskInfo.PID)
-
-	// Send ACK to sender (if exactly-once is enabled and not from leader)
-	if task.ExactlyOnce && tuple.SenderID != "" && tuple.SenderID != "leader" {
-		s.sendACKForTuple(&tuple, task)
-	}
 
 	return map[string]interface{}{
 		"success": true,

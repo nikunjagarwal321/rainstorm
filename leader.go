@@ -73,19 +73,39 @@ type Leader struct {
 	Metrics         map[string]*TaskMetrics // Map of task ID to TaskMetrics
 	Assignments     map[string]string       // Map of task ID to node address
 	server          *Server                 // Reference to the server
+	TaskStatuses    map[string]TaskStatus   // Map of task ID to last reported TaskStatus
 	mu              sync.RWMutex            // Mutex for thread-safe access
+	nextScaleNode   int                     // Round-robin index for placing newly scaled tasks
 }
 
 // NewLeader creates a new leader instance
 func NewLeader(server *Server) *Leader {
-	return &Leader{
-		Topology:    nil,
-		Nodes:       make(map[string]*NodeManager),
-		JobSpec:     nil,
-		Metrics:     make(map[string]*TaskMetrics),
-		Assignments: make(map[string]string),
-		server:      server,
+	leader := &Leader{
+		Topology:     nil,
+		Nodes:        make(map[string]*NodeManager),
+		JobSpec:      nil,
+		Metrics:      make(map[string]*TaskMetrics),
+		Assignments:  make(map[string]string),
+		TaskStatuses: make(map[string]TaskStatus),
+		server:       server,
 	}
+
+	// Start autoscale ticker: periodically evaluate scaling decisions based on
+	// the latest metrics rather than on every metrics report.
+	leader.AutoscaleTicker = time.NewTicker(1 * time.Second)
+	go func() {
+		for range leader.AutoscaleTicker.C {
+			if err := leader.Autoscale(); err != nil {
+				LogError(true, "Leader: Autoscale check failed: %v", err)
+			}
+		}
+	}()
+
+	// Start background task health monitor to restart failed tasks when
+	// exactly-once execution is enabled.
+	go leader.startTaskHealthMonitor()
+
+	return leader
 }
 
 // SubmitJob handles job submission
@@ -217,20 +237,6 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 	return topology, nil
 }
 
-// UpdateTopology updates the topology when tasks are added/removed
-func (l *Leader) UpdateTopology() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	LogInfo(true, "Leader: Updating topology")
-
-	// TODO: Rebuild topology based on current state
-	// TODO: This is called during autoscaling or node failures
-	// TODO: Notify all NodeManagers to update routing
-
-	return nil
-}
-
 // HandleTaskFailure handles task failure and triggers recovery
 func (l *Leader) HandleTaskFailure(taskID string) error {
 	l.mu.Lock()
@@ -242,26 +248,6 @@ func (l *Leader) HandleTaskFailure(taskID string) error {
 	// TODO: Reassign
 	// TODO: Update topology
 	// TODO: Notify NodeManagers
-
-	return nil
-}
-
-// Autoscale performs autoscaling based on metrics
-func (l *Leader) Autoscale() error {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	if l.JobSpec == nil || !l.JobSpec.Autoscale {
-		return nil // Autoscaling not enabled
-	}
-
-	LogInfo(true, "Leader: Running autoscaling check")
-
-	// TODO: Collect metrics from all nodes
-	// TODO: Analyze metrics (throughput, latency, etc.)
-	// TODO: Decide to scale up or down
-	// TODO: Add/remove tasks from stages
-	// TODO: Call UpdateTopology()
 
 	return nil
 }
@@ -279,7 +265,7 @@ func (l *Leader) InitializeTasks() error {
 		return fmt.Errorf("no topology to send")
 	}
 
-	if assignments == nil || len(assignments) == 0 {
+	if len(assignments) == 0 {
 		return fmt.Errorf("no task assignments available")
 	}
 
@@ -326,37 +312,6 @@ func (l *Leader) InitializeTasks() error {
 	// TODO: Handle failures
 
 	LogInfo(true, "Leader: All nodes initialized tasks successfully")
-	return nil
-}
-
-// AddTaskToNode adds a new task to a specific node via RPC
-// This is used for dynamic task addition (e.g., autoscaling)
-func (l *Leader) AddTaskToNode(task *Task, nodeAddress string) error {
-	l.mu.RLock()
-	jobSpec := l.JobSpec
-	l.mu.RUnlock()
-
-	if jobSpec == nil {
-		return fmt.Errorf("no job spec available")
-	}
-
-	if task == nil {
-		return fmt.Errorf("task is nil")
-	}
-
-	LogInfo(true, "Leader: Adding task %s to node %s", task.TaskID, nodeAddress)
-
-	// Call AddTask RPC on the target node
-	resp, err := CallAddTask(nodeAddress, task, jobSpec, l.server)
-	if err != nil {
-		return fmt.Errorf("failed to add task %s to node %s: %w", task.TaskID, nodeAddress, err)
-	}
-
-	if !resp.Success {
-		return fmt.Errorf("node %s failed to add task %s: %s", nodeAddress, task.TaskID, resp.Message)
-	}
-
-	LogInfo(true, "Leader: Successfully added task %s to node %s", task.TaskID, nodeAddress)
 	return nil
 }
 
@@ -409,50 +364,90 @@ func (l *Leader) SendTopologyUpdate() error {
 	return nil
 }
 
-// KillTaskOnNode kills a task process on a specific node
-// This is used for task removal or scaling down
-func (l *Leader) KillTaskOnNode(taskID string, nodeAddress string) error {
-	if taskID == "" {
-		return fmt.Errorf("taskID is empty")
-	}
-
-	if nodeAddress == "" {
-		return fmt.Errorf("nodeAddress is empty")
-	}
-
-	LogInfo(true, "Leader: Killing task %s on node %s", taskID, nodeAddress)
-
-	// Call KillTask RPC on the target node
-	resp, err := CallKillTask(nodeAddress, taskID, l.server)
-	if err != nil {
-		return fmt.Errorf("failed to kill task %s on node %s: %w", taskID, nodeAddress, err)
-	}
-
-	if !resp.Success {
-		return fmt.Errorf("node %s failed to kill task %s: %s", nodeAddress, taskID, resp.Message)
-	}
-
-	LogInfo(true, "Leader: Successfully killed task %s on node %s", taskID, nodeAddress)
-	return nil
-}
-
-// UpdateMetrics updates metrics and task status from a node's report
+// UpdateMetrics updates metrics and task status from a node's report.
 func (l *Leader) UpdateMetrics(report *NodeMetricsReport) {
+	// First update in-memory metrics under lock.
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	// Update task metrics
 	for _, metrics := range report.TaskMetrics {
 		l.Metrics[metrics.TaskID] = metrics
 	}
 
-	// Note: We don't store task status in leader currently, but we could if needed
-	// For now, we just log the status updates
+	// Update last known task status for each reported task.
 	for _, statusReport := range report.TaskStatus {
+		if l.TaskStatuses == nil {
+			l.TaskStatuses = make(map[string]TaskStatus)
+		}
+		l.TaskStatuses[statusReport.TaskID] = statusReport.Status
 		LogInfo(false, "Leader: Task %s status: %d (from node %s)", statusReport.TaskID, statusReport.Status, report.NodeID)
 	}
+	l.mu.Unlock()
 
 	LogInfo(false, "Leader: Updated metrics for %d tasks from node %s", len(report.TaskMetrics), report.NodeID)
+}
+
+// startTaskHealthMonitor periodically checks task statuses and attempts to
+// reinitialize failed or stopped tasks when exactly-once is enabled.
+func (l *Leader) startTaskHealthMonitor() {
+	ticker := time.NewTicker(1 * time.Second)
+	for range ticker.C {
+		l.mu.RLock()
+		job := l.JobSpec
+		if job == nil || !job.ExactlyOnce || l.Topology == nil {
+			l.mu.RUnlock()
+			continue
+		}
+
+		// Collect tasks that need to be restarted outside the lock.
+		type restartInfo struct {
+			taskID   string
+			nodeAddr string
+			status   TaskStatus
+		}
+		var toRestart []restartInfo
+
+		for taskID, status := range l.TaskStatuses {
+			if status == TaskRunning {
+				continue
+			}
+
+			task, ok := l.Topology.Tasks[taskID]
+			if !ok || task == nil {
+				continue
+			}
+			// Only restart tasks that are configured with exactly-once.
+			if !task.ExactlyOnce {
+				continue
+			}
+
+			nodeAddr, ok := l.Assignments[taskID]
+			if !ok || nodeAddr == "" {
+				continue
+			}
+
+			toRestart = append(toRestart, restartInfo{
+				taskID:   taskID,
+				nodeAddr: nodeAddr,
+				status:   status,
+			})
+		}
+		l.mu.RUnlock()
+
+		for _, r := range toRestart {
+			l.mu.RLock()
+			task := l.Topology.Tasks[r.taskID]
+			l.mu.RUnlock()
+			if task == nil {
+				continue
+			}
+
+			LogInfo(true, "Leader: Detected non-running task %s on %s (status=%d); attempting reinitialize (ExactlyOnce=%v)",
+				r.taskID, r.nodeAddr, r.status, task.ExactlyOnce)
+
+			if err := l.AddTaskToNode(task, r.nodeAddr); err != nil {
+				LogError(true, "Leader: Failed to reinitialize task %s on node %s: %v", r.taskID, r.nodeAddr, err)
+			}
+		}
+	}
 }
 
 // computeTaskAssignments computes which tasks should run on which nodes (round-robin)
@@ -518,6 +513,10 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 			}
 		}
 	}
+
+	// Remember where we left off so future autoscale scale-ups can continue
+	// the round-robin placement from the same point.
+	l.nextScaleNode = nodeIndex % len(aliveMembers)
 
 	return assignments, nil
 }

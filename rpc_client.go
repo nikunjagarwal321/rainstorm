@@ -256,6 +256,14 @@ func CallKillTask(address string, taskID string, server *Server) (*KillTaskRespo
 	return &resp, err
 }
 
+// CallListTasks makes an RPC call to list all task processes on a remote node.
+func CallListTasks(address string, server *Server) (*ListTasksResponse, error) {
+	req := &ListTasksRequest{}
+	var resp ListTasksResponse
+	err := makeRPCCall(address, "ListTasks", req, &resp, server)
+	return &resp, err
+}
+
 // CallReportMetrics makes an RPC call to report metrics to the leader
 func CallReportMetrics(address string, report *NodeMetricsReport, server *Server) (*ReportMetricsResponse, error) {
 	req := &ReportMetricsRequest{
