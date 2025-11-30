@@ -615,8 +615,12 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 	// Read file line by line
 	scanner := bufio.NewScanner(file)
 	lineNumber := 0
+	ticker := time.NewTicker(delay)
+	defer ticker.Stop()
 
 	for scanner.Scan() {
+		// Rate limiting: sleep if InputRate is specified
+		<-ticker.C
 		line := scanner.Text()
 		lineNumber++
 
@@ -652,10 +656,6 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 		LogInfo(true, "Leader: Sent tuple ID=%s (key=%s) to stage 1 task %s at %s",
 			tuple.ID, key, selectedTask.TaskID, selectedTask.Address)
 
-		// Rate limiting: sleep if InputRate is specified
-		if delay > 0 {
-			time.Sleep(delay)
-		}
 	}
 
 	if err := scanner.Err(); err != nil {
