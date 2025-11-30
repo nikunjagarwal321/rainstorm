@@ -73,6 +73,7 @@ type Leader struct {
 	Metrics         map[string]*TaskMetrics // Map of task ID to TaskMetrics
 	Assignments     map[string]string       // Map of task ID to node address
 	server          *Server                 // Reference to the server
+	TaskStatuses    map[string]TaskStatus   // Map of task ID to last reported TaskStatus
 	mu              sync.RWMutex            // Mutex for thread-safe access
 	nextScaleNode   int                     // Round-robin index for placing newly scaled tasks
 }
@@ -80,12 +81,13 @@ type Leader struct {
 // NewLeader creates a new leader instance
 func NewLeader(server *Server) *Leader {
 	leader := &Leader{
-		Topology:    nil,
-		Nodes:       make(map[string]*NodeManager),
-		JobSpec:     nil,
-		Metrics:     make(map[string]*TaskMetrics),
-		Assignments: make(map[string]string),
-		server:      server,
+		Topology:     nil,
+		Nodes:        make(map[string]*NodeManager),
+		JobSpec:      nil,
+		Metrics:      make(map[string]*TaskMetrics),
+		Assignments:  make(map[string]string),
+		TaskStatuses: make(map[string]TaskStatus),
+		server:       server,
 	}
 
 	// Start autoscale ticker: periodically evaluate scaling decisions based on
@@ -98,6 +100,10 @@ func NewLeader(server *Server) *Leader {
 			}
 		}
 	}()
+
+	// Start background task health monitor to restart failed tasks when
+	// exactly-once execution is enabled.
+	go leader.startTaskHealthMonitor()
 
 	return leader
 }
@@ -366,14 +372,82 @@ func (l *Leader) UpdateMetrics(report *NodeMetricsReport) {
 		l.Metrics[metrics.TaskID] = metrics
 	}
 
-	// Note: We don't store task status in leader currently, but we could if needed.
-	// For now, we just log the status updates.
+	// Update last known task status for each reported task.
 	for _, statusReport := range report.TaskStatus {
+		if l.TaskStatuses == nil {
+			l.TaskStatuses = make(map[string]TaskStatus)
+		}
+		l.TaskStatuses[statusReport.TaskID] = statusReport.Status
 		LogInfo(false, "Leader: Task %s status: %d (from node %s)", statusReport.TaskID, statusReport.Status, report.NodeID)
 	}
 	l.mu.Unlock()
 
 	LogInfo(false, "Leader: Updated metrics for %d tasks from node %s", len(report.TaskMetrics), report.NodeID)
+}
+
+// startTaskHealthMonitor periodically checks task statuses and attempts to
+// reinitialize failed or stopped tasks when exactly-once is enabled.
+func (l *Leader) startTaskHealthMonitor() {
+	ticker := time.NewTicker(1 * time.Second)
+	for range ticker.C {
+		l.mu.RLock()
+		job := l.JobSpec
+		if job == nil || !job.ExactlyOnce || l.Topology == nil {
+			l.mu.RUnlock()
+			continue
+		}
+
+		// Collect tasks that need to be restarted outside the lock.
+		type restartInfo struct {
+			taskID   string
+			nodeAddr string
+			status   TaskStatus
+		}
+		var toRestart []restartInfo
+
+		for taskID, status := range l.TaskStatuses {
+			if status == TaskRunning {
+				continue
+			}
+
+			task, ok := l.Topology.Tasks[taskID]
+			if !ok || task == nil {
+				continue
+			}
+			// Only restart tasks that are configured with exactly-once.
+			if !task.ExactlyOnce {
+				continue
+			}
+
+			nodeAddr, ok := l.Assignments[taskID]
+			if !ok || nodeAddr == "" {
+				continue
+			}
+
+			toRestart = append(toRestart, restartInfo{
+				taskID:   taskID,
+				nodeAddr: nodeAddr,
+				status:   status,
+			})
+		}
+		l.mu.RUnlock()
+
+		for _, r := range toRestart {
+			l.mu.RLock()
+			task := l.Topology.Tasks[r.taskID]
+			l.mu.RUnlock()
+			if task == nil {
+				continue
+			}
+
+			LogInfo(true, "Leader: Detected non-running task %s on %s (status=%d); attempting reinitialize (ExactlyOnce=%v)",
+				r.taskID, r.nodeAddr, r.status, task.ExactlyOnce)
+
+			if err := l.AddTaskToNode(task, r.nodeAddr); err != nil {
+				LogError(true, "Leader: Failed to reinitialize task %s on node %s: %v", r.taskID, r.nodeAddr, err)
+			}
+		}
+	}
 }
 
 // computeTaskAssignments computes which tasks should run on which nodes (round-robin)

@@ -158,6 +158,11 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 		}
 	}
 
+	// Send ACK to sender (if exactly-once is enabled and not from leader)
+	if task.ExactlyOnce && tuple.SenderID != "" && tuple.SenderID != "leader" {
+		s.sendACKForTuple(&tuple, task)
+	}
+
 	// Write tuple to the task's stdin pipe
 	if taskInfo.Stdin == nil {
 		return nil, fmt.Errorf("stdin pipe not available for task %s", tuple.TaskID)
@@ -175,11 +180,6 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 	}
 
 	LogInfo(true, "Rainstorm: Routed tuple ID=%s to task %s (PID=%d)", tuple.ID, tuple.TaskID, taskInfo.PID)
-
-	// Send ACK to sender (if exactly-once is enabled and not from leader)
-	if task.ExactlyOnce && tuple.SenderID != "" && tuple.SenderID != "leader" {
-		s.sendACKForTuple(&tuple, task)
-	}
 
 	return map[string]interface{}{
 		"success": true,

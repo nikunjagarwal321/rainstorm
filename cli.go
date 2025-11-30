@@ -106,6 +106,12 @@ func (s *Server) handleCommand(cmd string) {
 		s.handleRainStorm(parts[1:])
 	case "list_tasks":
 		s.handleListTasks()
+	case "kill_task":
+		if len(parts) != 3 {
+			ConsolePrintf("Invalid kill_task command format. Expected: kill_task <VM_NAME> <PID>\n")
+			return
+		}
+		s.handleKillTask(parts[1], parts[2])
 	default:
 		ConsolePrintf("Unknown command: %s\n", command)
 	}
@@ -216,6 +222,71 @@ func (s *Server) handleListTasks() {
 				t.VM, nodeAddr, t.Stage, t.TaskID, t.PID, t.OpExe)
 		}
 	}
+}
+
+// handleKillTask kills a task given a VM name and PID by finding the corresponding
+// task on that VM and issuing a KillTask RPC to the node hosting it.
+// Usage: kill_task <VM_NAME> <PID>
+func (s *Server) handleKillTask(vmName string, pidStr string) {
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		ConsolePrintf("Invalid PID '%s'. PID must be a positive integer.\n", pidStr)
+		return
+	}
+
+	// Resolve VM name to node address using the membership list.
+	if s.Members == nil {
+		ConsolePrintf("Membership list is not available; cannot resolve VM name.\n")
+		return
+	}
+
+	var nodeAddr string
+	for _, member := range s.Members.GetAll() {
+		if AddressToVMName[member.Address] == vmName {
+			nodeAddr = member.Address
+			break
+		}
+	}
+	if nodeAddr == "" {
+		ConsolePrintf("Could not find node for VM '%s'. Ensure the VM is part of the membership list.\n", vmName)
+		return
+	}
+
+	// Ask the target node for its task list to map PID -> TaskID.
+	resp, err := CallListTasks(nodeAddr, s)
+	if err != nil {
+		ConsolePrintf("Failed to list tasks on node %s: %v\n", nodeAddr, err)
+		return
+	}
+	if !resp.Success {
+		ConsolePrintf("Node %s failed to list tasks: %s\n", nodeAddr, resp.Message)
+		return
+	}
+
+	var targetTaskID string
+	for _, t := range resp.Tasks {
+		if t.PID == pid && (t.VM == "" || t.VM == vmName) {
+			targetTaskID = t.TaskID
+			break
+		}
+	}
+	if targetTaskID == "" {
+		ConsolePrintf("No task found on VM %s with PID %d\n", vmName, pid)
+		return
+	}
+
+	// Issue KillTask RPC to the node that hosts this task.
+	killResp, err := CallKillTask(nodeAddr, targetTaskID, s)
+	if err != nil {
+		ConsolePrintf("Failed to send KillTask to %s for task %s (PID=%d): %v\n", nodeAddr, targetTaskID, pid, err)
+		return
+	}
+	if !killResp.Success {
+		ConsolePrintf("Node %s failed to kill task %s (PID=%d): %s\n", nodeAddr, targetTaskID, pid, killResp.Message)
+		return
+	}
+
+	ConsolePrintf("Killed task %s on VM %s (node=%s, PID=%d)\n", targetTaskID, vmName, nodeAddr, pid)
 }
 
 // parseMultiAppend parses multiappend command: multiappend HyDFSfilename VM1 ... VMN localfile1 ... localfileN
