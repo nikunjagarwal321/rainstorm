@@ -112,6 +112,10 @@ func (s *Server) handleCommand(cmd string) {
 			return
 		}
 		s.handleKillTask(parts[1], parts[2])
+	case "print_topology":
+		s.handlePrintTopology()
+	case "print_stage_rates":
+		s.handlePrintStageRates()
 	default:
 		ConsolePrintf("Unknown command: %s\n", command)
 	}
@@ -353,6 +357,7 @@ func (s *Server) parseMultiAppend(args []string) (string, []string, []string) {
 // Each operation can include arguments using "::" as delimiter: "exe::arg1::arg2::..."
 // Example: "filter::ERROR" means exe=filter, args=["ERROR"]
 // Example: "transform" means exe=transform, args=[]
+// TODO: modify the filter to pass regex and other expressions.
 func (s *Server) handleRainStorm(args []string) {
 	// Minimum required: 2 (Nstages, Ntasks_per_stage) + Nstages (exe paths) + 7 (fixed args at end)
 	if len(args) < 9 {
@@ -452,17 +457,6 @@ func (s *Server) handleRainStorm(args []string) {
 		}
 	}
 
-	// Determine leader address (source address)
-	// If this node is the leader, use its address; otherwise use introducer address
-	var sourceAddress string
-	if s.IsIntroducer && s.Leader != nil {
-		// This node is the leader
-		sourceAddress = s.Addr
-	} else {
-		// Send to leader (introducer)
-		sourceAddress = s.IntroducerAddr
-	}
-
 	// Create JobSpec
 	jobSpec := &JobSpec{
 		NStages:       nStages,
@@ -470,7 +464,7 @@ func (s *Server) handleRainStorm(args []string) {
 		StageOps:      stageOps,
 		SourceDir:     hydfsSrcDir,
 		DestFile:      hydfsDestFile,
-		SourceAddress: sourceAddress,
+		SourceAddress: s.IntroducerAddr, // introducer will be the source
 		ExactlyOnce:   exactlyOnce,
 		Autoscale:     autoscaleEnabled,
 		InputRate:     inputRate,
@@ -515,4 +509,24 @@ func (s *Server) sendSubmitJobToLeader(jobSpec *JobSpec) error {
 	}
 
 	return nil
+}
+
+// handlePrintTopology prints the topology showing stages, tasks, and VM IDs
+func (s *Server) handlePrintTopology() {
+	if s.Leader == nil {
+		ConsolePrintf("print_topology can only be run on the leader (introducer).\n")
+		return
+	}
+
+	s.Leader.PrintTopology()
+}
+
+// handlePrintStageRates prints the input rate (throughput) for each stage
+func (s *Server) handlePrintStageRates() {
+	if s.Leader == nil {
+		ConsolePrintf("print_stage_rates can only be run on the leader (introducer).\n")
+		return
+	}
+
+	s.Leader.PrintStageInputRates()
 }

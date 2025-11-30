@@ -197,13 +197,13 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 	// Logs are stored under the task directory on this node.
 	var inputLog, outputLog *os.File
 	var exactlyOnceMgr *ExactlyOnceManager = nil
-	if task.ExactlyOnce {
+	if task.ExactlyOnce { // TODO: why do we have it only for exactly once? it should be valid for atleast once as well
 		taskDir := nm.getTaskDirectory(task.TaskID)
 		if err := os.MkdirAll(taskDir, 0755); err != nil {
 			LogError(true, "NodeManager: Failed to create task directory %s for logs: %v", taskDir, err)
 		} else {
-			inputPath := filepath.Join(taskDir, "input.log")
-			outputPath := filepath.Join(taskDir, "output.log")
+			inputPath := filepath.Join(taskDir, "input.log")   // TODO: move file name to config file
+			outputPath := filepath.Join(taskDir, "output.log") // TODO: Each invocation of RainStorm or RainStorm task should use a new log file.
 
 			var err1, err2 error
 			// Open logs for read/write so ExactlyOnceManager can restore state by reading

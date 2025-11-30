@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -92,7 +93,7 @@ func NewLeader(server *Server) *Leader {
 
 	// Start autoscale ticker: periodically evaluate scaling decisions based on
 	// the latest metrics rather than on every metrics report.
-	leader.AutoscaleTicker = time.NewTicker(1 * time.Second)
+	leader.AutoscaleTicker = time.NewTicker(1 * time.Second) // TODO: move this to config
 	go func() {
 		for range leader.AutoscaleTicker.C {
 			if err := leader.Autoscale(); err != nil {
@@ -181,7 +182,6 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 
 	// Create tasks for processing stages (stages 1 to NStages)
 	// Stages 1 to NStages are processing stages (use StageOps)
-	taskIDCounter := 0
 	totalStages := job.NStages // Only processing stages (no stage 0)
 
 	for stage := 1; stage <= totalStages; stage++ {
@@ -190,7 +190,6 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 		// Create TasksPerStage tasks for this stage
 		for taskIdx := 0; taskIdx < job.TasksPerStage; taskIdx++ {
 			taskID := fmt.Sprintf("task-%d-%d-%d", stage, taskIdx, timestamp)
-			taskIDCounter++
 
 			// Create task
 			task := NewTask(taskID, stage)
@@ -203,14 +202,11 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 			// Stage 1 tasks receive data from leader (SourceAddress)
 			// Stages 2+ connect to previous stage tasks
 			if stage == 1 {
-				// Stage 1 tasks receive data from leader (SourceAddress)
-				// Use a special key "leader" to identify the source
 				if job.SourceAddress != "" {
 					task.AddInputTask("leader", job.SourceAddress)
 					LogInfo(true, "Leader: Set stage 1 task %s InputTask from leader at %s", taskID, job.SourceAddress)
 				}
 			} else if stage > 1 {
-				// Connect to all tasks in previous stage (InputTasks)
 				// Will be filled in with actual node:port after assignments are computed
 				for prevTaskIdx := 0; prevTaskIdx < job.TasksPerStage; prevTaskIdx++ {
 					prevTaskID := fmt.Sprintf("task-%d-%d-%d", stage-1, prevTaskIdx, timestamp)
@@ -253,7 +249,7 @@ func (l *Leader) HandleTaskFailure(taskID string) error {
 }
 
 // InitializeTasks sends the full topology and assignments to all nodes to initialize tasks
-// Returns error if any node fails to initialize tasks (readiness check is implicit in response)
+// Returns error if any node fails to initialize tasks
 // Assumes assignments have already been computed and stored in l.Assignments
 func (l *Leader) InitializeTasks() error {
 	l.mu.RLock()
@@ -289,6 +285,7 @@ func (l *Leader) InitializeTasks() error {
 		inputRate = l.JobSpec.InputRate
 	}
 
+	// TODO: OPTIMIZATION this can be done in parallel
 	for nodeAddr := range nodeSet {
 		resp, err := CallInitializeTasks(nodeAddr, topology.JobID, topology, assignments, l.JobSpec, sourceDir, inputRate, l.server)
 		if err != nil {
@@ -387,8 +384,9 @@ func (l *Leader) UpdateMetrics(report *NodeMetricsReport) {
 
 // startTaskHealthMonitor periodically checks task statuses and attempts to
 // reinitialize failed or stopped tasks when exactly-once is enabled.
+// TODO: why do we need exactly once check? Even if it is not exactly once, i think we should reinitialize since we want to have atleast
 func (l *Leader) startTaskHealthMonitor() {
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(1 * time.Second) // TODO : move this to config
 	for range ticker.C {
 		l.mu.RLock()
 		job := l.JobSpec
@@ -517,6 +515,7 @@ func (l *Leader) computeTaskAssignments(topology *Topology) (map[string]string, 
 	// Remember where we left off so future autoscale scale-ups can continue
 	// the round-robin placement from the same point.
 	l.nextScaleNode = nodeIndex % len(aliveMembers)
+	// Comment: we may not need this. This can be computed dynamically.
 
 	return assignments, nil
 }
@@ -533,6 +532,7 @@ func (l *Leader) StartStreaming() error {
 	if job != nil {
 		go l.startSourceTask(job, topology)
 	}
+	// TODO: Source/leader should also maintain a Sent Queue. which contains which tuples are sent and which are ACKed.
 
 	return nil
 }
@@ -664,4 +664,148 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 	}
 
 	LogInfo(true, "Leader: Read %d lines from file %s", lineNumber, fileName)
+}
+
+// PrintTopology prints the topology in a formatted UI manner showing stages, tasks, and VM IDs
+func (l *Leader) PrintTopology() {
+	l.mu.RLock()
+	topology := l.Topology
+	assignments := l.Assignments
+	l.mu.RUnlock()
+
+	if topology == nil {
+		ConsolePrintln("╔════════════════════════════════════╗")
+		ConsolePrintln("║     No Topology Available         ║")
+		ConsolePrintln("╚════════════════════════════════════╝")
+		return
+	}
+
+	// Group tasks by stage
+	stageTasks := make(map[int][]*Task)
+	for _, task := range topology.Tasks {
+		stageTasks[task.Stage] = append(stageTasks[task.Stage], task)
+	}
+
+	// Sort stages
+	stages := make([]int, 0, len(stageTasks))
+	for stage := range stageTasks {
+		stages = append(stages, stage)
+	}
+	sort.Ints(stages)
+
+	// Sort tasks within each stage by task ID for consistent display
+	for stage := range stageTasks {
+		sort.Slice(stageTasks[stage], func(i, j int) bool {
+			return stageTasks[stage][i].TaskID < stageTasks[stage][j].TaskID
+		})
+	}
+
+	// Print header
+	ConsolePrintln()
+	ConsolePrintln("╔════════════════════════════════════════════════════════════════════════════╗")
+	ConsolePrintf("║  Topology: %-65s ║\n", topology.JobID)
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+	ConsolePrintf("║  Total Stages: %-3d  |  Total Tasks: %-3d                                  ║\n", len(stages), len(topology.Tasks))
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+
+	// Print each stage
+	for _, stage := range stages {
+		tasks := stageTasks[stage]
+		ConsolePrintf("║                                                                                ║\n")
+		ConsolePrintf("║  Stage %-3d (%d task(s))                                                          ║\n", stage, len(tasks))
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+		ConsolePrintln("║  Task ID                                    │  VM ID (Node Address)         ║")
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+
+		// Print each task in this stage
+		for _, task := range tasks {
+			vmID := task.NodeID
+			if vmID == "" {
+				// Try to get from assignments if NodeID is not set
+				if nodeAddr, exists := assignments[task.TaskID]; exists {
+					vmID = nodeAddr
+				} else {
+					vmID = "N/A"
+				}
+			}
+			ConsolePrintf("║  %-42s │  %-29s ║\n", task.TaskID, vmID)
+		}
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+	}
+
+	ConsolePrintln("╚════════════════════════════════════════════════════════════════════════════╝")
+	ConsolePrintln()
+}
+
+// PrintStageInputRates prints the input rate (throughput) for each stage
+func (l *Leader) PrintStageInputRates() {
+	l.mu.RLock()
+	topology := l.Topology
+	metrics := l.Metrics
+	l.mu.RUnlock()
+
+	if topology == nil {
+		ConsolePrintln("╔════════════════════════════════════╗")
+		ConsolePrintln("║     No Topology Available         ║")
+		ConsolePrintln("╚════════════════════════════════════╝")
+		return
+	}
+
+	// Aggregate throughput per stage
+	stageThroughput := make(map[int]float64)
+	for taskID, taskMetrics := range metrics {
+		if taskMetrics == nil {
+			continue
+		}
+		task, ok := topology.Tasks[taskID]
+		if !ok || task == nil {
+			continue
+		}
+		stageThroughput[task.Stage] += taskMetrics.Throughput
+	}
+
+	// Get sorted stages from topology (to show all stages even if no metrics)
+	stages := make([]int, 0)
+	if len(topology.Stages) > 0 {
+		stages = append(stages, topology.Stages...)
+		sort.Ints(stages)
+	} else {
+		// Fallback: get stages from tasks if Stages list is empty
+		stageSet := make(map[int]bool)
+		for _, task := range topology.Tasks {
+			if task != nil {
+				stageSet[task.Stage] = true
+			}
+		}
+		for stage := range stageSet {
+			stages = append(stages, stage)
+		}
+		sort.Ints(stages)
+	}
+
+	// Print header
+	ConsolePrintln()
+	ConsolePrintln("╔════════════════════════════════════════════════════════════════════════════╗")
+	ConsolePrintln("║  Stage Input Rates (Tuples per Second)                                     ║")
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+	ConsolePrintln("║  Stage  │  Input Rate (tuples/sec)                                        ║")
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+
+	// Print each stage's input rate
+	for _, stage := range stages {
+		rate := stageThroughput[stage]
+		if rate == 0 {
+			ConsolePrintf("║  %-5d  │  %-55s ║\n", stage, "0.00 (no metrics)")
+		} else {
+			ConsolePrintf("║  %-5d  │  %-55.2f ║\n", stage, rate)
+		}
+	}
+
+	// If no stages available, show message
+	if len(stages) == 0 {
+		ConsolePrintln("║  No stages available                                                    ║")
+	}
+
+	ConsolePrintln("╚════════════════════════════════════════════════════════════════════════════╝")
+	ConsolePrintln()
 }

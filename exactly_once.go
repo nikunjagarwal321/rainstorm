@@ -299,6 +299,7 @@ func (eom *ExactlyOnceManager) restoreFromLogs() {
 						continue
 					}
 					eom.sentTuples[rec.TupleID] = &st
+					// TODO: check for corner condition if we want to delete or just keep update status
 				case "ACK":
 					delete(eom.sentTuples, rec.TupleID)
 				}
@@ -343,6 +344,7 @@ func (eom *ExactlyOnceManager) logRecord(f *os.File, recType string, tupleID str
 // send time is older than retryInterval. The actual send logic is provided by
 // the caller via the send callback. This method is safe to call concurrently
 // with other ExactlyOnceManager operations.
+// TODO: i see we are passing function in param. make sure how it is being used
 func (eom *ExactlyOnceManager) RetryPendingSends(retryInterval time.Duration, send func(*SentTuple) error) {
 	if eom.isFinalStage || send == nil {
 		return

@@ -9,14 +9,14 @@ import (
 
 // RainstormMessage represents a message sent over the Rainstorm TCP RPC connection
 type RainstormMessage struct {
-	Type    string          `json:"type"`    // Message type (e.g., "TUPLE", "ACK", "CONTROL")
-	Payload json.RawMessage `json:"payload"` // Message payload (JSON)
+	Type    string          `json:"type"` // Message type (e.g., "TUPLE", "ACK")
+	Payload json.RawMessage `json:"payload"`
 }
 
 // startRainstormListener starts a TCP listener on port+2000 that can access NodeManager
 func (s *Server) startRainstormListener() {
 	// Extract port from server address and add 2000
-	_, portStr, err := net.SplitHostPort(s.Addr)
+	host, portStr, err := net.SplitHostPort(s.Addr)
 	if err != nil {
 		LogError(true, "Failed to parse server address for Rainstorm listener: %v", err)
 		return
@@ -29,7 +29,6 @@ func (s *Server) startRainstormListener() {
 	}
 
 	rainstormPort := port + 2000
-	host, _, _ := net.SplitHostPort(s.Addr)
 	rainstormAddr := fmt.Sprintf("%s:%d", host, rainstormPort)
 
 	// Start TCP listener
@@ -64,6 +63,7 @@ func (s *Server) handleRainstormConnection(conn net.Conn) {
 
 	decoder := json.NewDecoder(conn)
 	encoder := json.NewEncoder(conn)
+	// TODO: Optimize : Try to connect only once rather than connecting everytime when a new msg comes.
 
 	for {
 		var msg RainstormMessage
@@ -103,8 +103,6 @@ func (s *Server) routeRainstormMessage(msg *RainstormMessage) (interface{}, erro
 		return s.handleTupleMessage(msg.Payload)
 	case "ACK":
 		return s.handleACKMessage(msg.Payload)
-	case "CONTROL":
-		return s.handleControlMessage(msg.Payload)
 	default:
 		return nil, fmt.Errorf("unknown message type: %s", msg.Type)
 	}
@@ -256,24 +254,5 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 	return map[string]interface{}{
 		"success": true,
 		"message": "ACK processed",
-	}, nil
-}
-
-// handleControlMessage handles control messages (start, stop, etc.)
-func (s *Server) handleControlMessage(payload json.RawMessage) (interface{}, error) {
-	var control map[string]interface{}
-	if err := json.Unmarshal(payload, &control); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal control message: %w", err)
-	}
-
-	action := control["action"].(string)
-	LogInfo(true, "Rainstorm: Received control message: action=%s", action)
-
-	// TODO: Handle control actions (start, stop, etc.)
-	// Access NodeManager via s.NodeManager
-
-	return map[string]interface{}{
-		"success": true,
-		"message": fmt.Sprintf("Control action %s processed", action),
 	}, nil
 }

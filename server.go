@@ -108,6 +108,8 @@ func NewServer(addr, introducerAddr string, isIntroducer bool) *Server {
 
 	// Initialize Leader if this node is the introducer (assumes introducer is leader)
 	if isIntroducer {
+		// TODO: Rather than having it here, we should move it to where we are calling Rainstorm
+		// Basically see if we can handle parallel job submissions
 		server.Leader = NewLeader(server)
 		LogInfo(true, "Initialized Leader on introducer node %s", addr)
 	}
