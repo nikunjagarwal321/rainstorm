@@ -15,7 +15,6 @@ type Tuple struct {
 	Key       string
 	Value     string
 	Timestamp time.Time
-	BatchID   string
 	SenderID  string
 	TaskID    string
 }
@@ -69,7 +68,6 @@ func main() {
 					Key:       tuple.Key,
 					Value:     strings.TrimSpace(fields[i]), // Each field becomes a separate tuple value
 					Timestamp: tuple.Timestamp,
-					BatchID:   tuple.BatchID,
 					SenderID:  tuple.SenderID,
 					TaskID:    tuple.TaskID,
 				}

@@ -15,7 +15,6 @@ type Tuple struct {
 	Key        string
 	Value      string
 	Timestamp  time.Time
-	BatchID    string
 	SenderID   string
 	TaskID     string
 	OriginalID string // Original input tuple ID that generated this output
