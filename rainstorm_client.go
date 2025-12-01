@@ -51,7 +51,17 @@ func SendRainstormMessage(address string, msgType string, payload interface{}) (
 }
 
 // SendTuple sends a tuple message to a Rainstorm server
-func SendTuple(address string, tuple *Tuple) (interface{}, error) {
+// If exactlyOnceMgr is provided, the tuple will be tracked in sentTuples before sending
+// If originalID is provided, it will be used as the original tuple ID; otherwise tuple.ID is used
+func SendTuple(address string, tuple *Tuple, exactlyOnceMgr *ExactlyOnceManager, originalID ...string) (interface{}, error) {
+	// If ExactlyOnceManager is provided, track the tuple before sending
+
+	origID := tuple.ID
+	if len(originalID) > 0 {
+		origID = originalID[0]
+	}
+	exactlyOnceMgr.AddSentTuple(tuple, origID, address)
+
 	return SendRainstormMessage(address, "TUPLE", tuple)
 }
 
@@ -62,6 +72,15 @@ func SendACK(address string, tupleID string, taskID string) (interface{}, error)
 		"task_id":  taskID,
 	}
 	return SendRainstormMessage(address, "ACK", ack)
+}
+
+// SendEOF sends an EOF control message to a Rainstorm server
+func SendEOF(address string, taskID string, senderID string) (interface{}, error) {
+	eof := map[string]string{
+		"task_id":   taskID,
+		"sender_id": senderID,
+	}
+	return SendRainstormMessage(address, "EOF", eof)
 }
 
 // SendControlMessage sends a control message to a Rainstorm server

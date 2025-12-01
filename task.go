@@ -11,9 +11,9 @@ type Tuple struct {
 	Key       string    // Tuple key
 	Value     string    // Tuple value
 	Timestamp time.Time // Timestamp when tuple was created
-	BatchID   string    // Optional batch ID for batching
 	SenderID  string    // Upstream task ID that sent this tuple
 	TaskID    string    // Target task ID for routing (where this tuple should be sent)
+	EOF       *bool     `json:"EOF,omitempty"` // Optional EOF marker
 }
 
 // TaskStatus represents the current status of a task (as integer enum)

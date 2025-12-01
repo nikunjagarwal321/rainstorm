@@ -75,6 +75,7 @@ type Leader struct {
 	Assignments     map[string]string       // Map of task ID to node address
 	server          *Server                 // Reference to the server
 	TaskStatuses    map[string]TaskStatus   // Map of task ID to last reported TaskStatus
+	ExactlyOnceMgr  *ExactlyOnceManager     // Exactly-once semantics manager for leader (source)
 	mu              sync.RWMutex            // Mutex for thread-safe access
 	nextScaleNode   int                     // Round-robin index for placing newly scaled tasks
 }
@@ -529,10 +530,20 @@ func (l *Leader) StartStreaming() error {
 	job := l.JobSpec
 	l.mu.RUnlock()
 
+	// Initialize ExactlyOnceManager if exactly-once is enabled
+
+	l.mu.Lock()
+	if l.ExactlyOnceMgr == nil {
+		// Leader is a source (isSource=true) and not final stage (isFinalStage=false)
+		// No log files needed for leader since it's just tracking sent tuples
+		l.ExactlyOnceMgr = NewExactlyOnceManager(true, false, nil, nil)
+		LogInfo(true, "Leader: Initialized ExactlyOnceManager for source streaming")
+	}
+	l.mu.Unlock()
+
 	if job != nil {
 		go l.startSourceTask(job, topology)
 	}
-	// TODO: Source/leader should also maintain a Sent Queue. which contains which tuples are sent and which are ACKed.
 
 	return nil
 }
@@ -580,6 +591,7 @@ func (l *Leader) startSourceTask(job *JobSpec, topology *Topology) {
 		LogInfo(true, "Leader: SourceDir is a file, reading directly: %s", job.SourceDir)
 		fileName := filepath.Base(job.SourceDir)
 		l.readFileAndEmitTuples(job.SourceDir, fileName, delay, stage1Tasks)
+		l.sendEOFToAllStage1Tasks(stage1Tasks)
 		return
 	}
 
@@ -599,8 +611,22 @@ func (l *Leader) startSourceTask(job *JobSpec, topology *Topology) {
 		filePath := filepath.Join(job.SourceDir, file.Name())
 		l.readFileAndEmitTuples(filePath, file.Name(), delay, stage1Tasks)
 	}
+	l.sendEOFToAllStage1Tasks(stage1Tasks)
 
 	LogInfo(true, "Leader: Finished reading all files from source directory")
+}
+
+func (l *Leader) sendEOFToAllStage1Tasks(stage1Tasks []*Task) {
+	// Send EOF
+	for _, t := range stage1Tasks {
+		_, err := SendEOF(t.Address, t.TaskID, "leader")
+		if err != nil {
+			LogError(true, "Leader: Failed to send EOF to task %s at %s: %v",
+				t.TaskID, t.Address, err)
+		} else {
+			LogInfo(true, "Leader: Sent EOF to task %s at %s", t.TaskID, t.Address)
+		}
+	}
 }
 
 // readFileAndEmitTuples reads a file and emits tuples for each line, routing to stage 1 tasks
@@ -631,7 +657,6 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 			Key:       key,
 			Value:     line,
 			Timestamp: time.Now(),
-			BatchID:   fileName, // Use filename as batch ID
 			SenderID:  "leader",
 		}
 
@@ -645,8 +670,8 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 		// Set target task ID
 		tuple.TaskID = selectedTask.TaskID
 
-		// Send tuple to selected stage 1 task
-		_, err := SendTuple(selectedTask.Address, tuple)
+		// Send tuple to selected stage 1 task (tracking happens inside SendTuple if manager is provided)
+		_, err := SendTuple(selectedTask.Address, tuple, l.ExactlyOnceMgr, tuple.ID)
 		if err != nil {
 			LogError(true, "Leader: Failed to send tuple ID=%s (key=%s) to stage 1 task %s at %s: %v",
 				tuple.ID, key, selectedTask.TaskID, selectedTask.Address, err)
