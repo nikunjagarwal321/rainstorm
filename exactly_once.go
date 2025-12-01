@@ -385,7 +385,8 @@ func (eom *ExactlyOnceManager) startRetryLoop() {
 				if st == nil || st.Tuple == nil || st.Destination == "" {
 					return nil
 				}
-				if _, err := SendTuple(st.Destination, st.Tuple); err != nil {
+				// Pass nil for exactlyOnceMgr since tuple is already tracked in sentTuples
+				if _, err := SendTuple(st.Destination, st.Tuple, eom, st.OriginalID); err != nil {
 					LogError(true, "ExactlyOnce: Failed to retry send for tuple ID=%s to %s: %v",
 						st.Tuple.ID, st.Destination, err)
 					return err

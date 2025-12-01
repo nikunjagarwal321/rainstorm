@@ -15,7 +15,6 @@ type Tuple struct {
 	Key       string
 	Value     string
 	Timestamp time.Time
-	BatchID   string
 	SenderID  string
 	TaskID    string
 }
@@ -61,4 +60,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-

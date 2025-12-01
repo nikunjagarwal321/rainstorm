@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -457,6 +458,21 @@ func (s *Server) handleRainStorm(args []string) {
 		}
 	}
 
+	host, portStr, err := net.SplitHostPort(s.IntroducerAddr)
+	if err != nil {
+		LogError(true, "Failed to parse UDP address: %v", err)
+		return
+	}
+
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		LogError(true, "Failed to parse port: %v", err)
+		return
+	}
+
+	sourcePort := port + 2000
+	sourceAddress := fmt.Sprintf("%s:%d", host, sourcePort)
+
 	// Create JobSpec
 	jobSpec := &JobSpec{
 		NStages:       nStages,
@@ -464,7 +480,7 @@ func (s *Server) handleRainStorm(args []string) {
 		StageOps:      stageOps,
 		SourceDir:     hydfsSrcDir,
 		DestFile:      hydfsDestFile,
-		SourceAddress: s.IntroducerAddr, // introducer will be the source
+		SourceAddress: sourceAddress, // introducer will be the source
 		ExactlyOnce:   exactlyOnce,
 		Autoscale:     autoscaleEnabled,
 		InputRate:     inputRate,

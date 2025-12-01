@@ -49,17 +49,18 @@ type TaskInfo struct {
 
 // NodeManager manages all tasks running on a single node
 type NodeManager struct {
-	NodeID         string                    // Node identifier
-	TaskInfos      map[string]*TaskInfo      // Map of task ID to TaskInfo
-	TaskStatus     map[string]TaskStatus     // Map of task ID to TaskStatus
-	Metrics        map[string]*TaskMetrics   // Map of task ID to TaskMetrics
-	WALFiles       map[string]*os.File       // Map of task ID to WAL file handle (for exactly-once)
-	server         *Server                   // Reference to the server
-	currentJobSpec *JobSpec                  // Current job spec (set during InitializeTasks)
-	inputRate      int                       // Input rate (tuples per second)
-	leaderAddress  string                    // Leader address for sending metrics
-	metricsHistory map[string]metricsHistory // Internal history for throughput calculations
-	mu             sync.RWMutex              // Mutex for thread-safe access
+	NodeID         string                     // Node identifier
+	TaskInfos      map[string]*TaskInfo       // Map of task ID to TaskInfo
+	TaskStatus     map[string]TaskStatus      // Map of task ID to TaskStatus
+	Metrics        map[string]*TaskMetrics    // Map of task ID to TaskMetrics
+	WALFiles       map[string]*os.File        // Map of task ID to WAL file handle (for exactly-once)
+	server         *Server                    // Reference to the server
+	currentJobSpec *JobSpec                   // Current job spec (set during InitializeTasks)
+	inputRate      int                        // Input rate (tuples per second)
+	leaderAddress  string                     // Leader address for sending metrics
+	metricsHistory map[string]metricsHistory  // Internal history for throughput calculations
+	eofReceived    map[string]map[string]bool // Map of taskID -> upstreamTaskID -> received (tracks EOF from upstream tasks)
+	mu             sync.RWMutex               // Mutex for thread-safe access
 }
 
 // incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
@@ -110,6 +111,7 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 		WALFiles:       make(map[string]*os.File),
 		server:         server,
 		metricsHistory: make(map[string]metricsHistory),
+		eofReceived:    make(map[string]map[string]bool),
 	}
 	// Start monitor goroutine
 	go nm.startMonitor()
@@ -121,7 +123,11 @@ func (nm *NodeManager) InitializeTasks(topology *Topology, assignments map[strin
 	// Update leader address from jobSpec if available
 	if nm.leaderAddress == "" && jobSpec != nil && jobSpec.SourceAddress != "" {
 		// Extract leader address from SourceAddress (remove port+2000 if present, use base port)
-		nm.leaderAddress = jobSpec.SourceAddress
+
+		host, portStr, _ := net.SplitHostPort(jobSpec.SourceAddress)
+		port, _ := strconv.Atoi(portStr)
+		// Leader control plane is on :5000
+		nm.leaderAddress = fmt.Sprintf("%s:%d", host, port-2000)
 		LogInfo(true, "NodeManager: Set leader address to %s from job spec", nm.leaderAddress)
 	} else if nm.leaderAddress == "" && nm.server != nil && nm.server.IsIntroducer {
 		nm.leaderAddress = nm.server.Addr
@@ -707,20 +713,19 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 		Key:       tuple.Key,
 		Value:     tuple.Value,
 		Timestamp: tuple.Timestamp,
-		BatchID:   tuple.BatchID,
 		SenderID:  tuple.SenderID,
 		TaskID:    selectedTaskID, // Set target task ID for routing
 	}
 
-	// Exactly-once semantics: Add to sent_tuples before sending
-	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
-		taskInfo.ExactlyOnceMgr.AddSentTuple(&forwardTuple, originalID, selectedAddr)
-		// Note: We don't mark as processed here - that happens when all outputs are sent
-		// (handled by IncrementOutputCount in readTaskOutput)
-	}
-
 	// Send tuple to the selected downstream task via Rainstorm TCP RPC
-	_, err := SendTuple(selectedAddr, &forwardTuple)
+	// Exactly-once semantics: tracking happens inside SendTuple if manager is provided
+	// Note: We don't mark as processed here - that happens when all outputs are sent
+	// (handled by IncrementOutputCount in readTaskOutput)
+	var exactlyOnceMgr *ExactlyOnceManager
+	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+		exactlyOnceMgr = taskInfo.ExactlyOnceMgr
+	}
+	_, err := SendTuple(selectedAddr, &forwardTuple, exactlyOnceMgr, originalID)
 	if err != nil {
 		LogError(true, "NodeManager: Task %s: Failed to forward tuple ID=%s (key=%s) to downstream task %s at %s: %v",
 			task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr, err)
@@ -732,6 +737,100 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 
 	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
 		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)
+}
+
+// recordEOFReceived records that an EOF was received from an upstream task
+// Returns true if all upstream tasks have now sent EOF
+func (nm *NodeManager) recordEOFReceived(taskID string, upstreamTaskID string) (bool, error) {
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+
+	// Get task info to check upstream tasks
+	taskInfo, exists := nm.TaskInfos[taskID]
+	if !exists {
+		return false, fmt.Errorf("task %s not found", taskID)
+	}
+
+	if taskInfo.Task == nil {
+		return false, fmt.Errorf("task %s is nil", taskID)
+	}
+
+	// Initialize EOF tracking for this task if needed
+	if nm.eofReceived[taskID] == nil {
+		nm.eofReceived[taskID] = make(map[string]bool)
+	}
+
+	// Mark this upstream task as having sent EOF
+	nm.eofReceived[taskID][upstreamTaskID] = true
+
+	// Count how many upstream tasks have sent EOF
+	receivedCount := len(nm.eofReceived[taskID])
+
+	// Get total number of upstream tasks (excluding "leader" if it exists)
+	upstreamTaskCount := len(taskInfo.Task.InputTasks)
+	// If leader is in InputTasks, we still count it as an upstream task
+	// So upstreamTaskCount is the total number of upstream tasks
+
+	LogInfo(true, "NodeManager: Task %s: Received EOF from upstream task %s (%d/%d upstream tasks)",
+		taskID, upstreamTaskID, receivedCount, upstreamTaskCount)
+
+	// Check if all upstream tasks have sent EOF
+	if receivedCount >= upstreamTaskCount {
+		LogInfo(true, "NodeManager: Task %s: All %d upstream tasks have sent EOF", taskID, upstreamTaskCount)
+		// Clear the tracking map after processing (in case we need to handle EOF again)
+		// We'll clear it after the EOF tuple is sent and broadcast is done
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// clearEOFTracking clears the EOF tracking for a task (called after EOF is processed)
+func (nm *NodeManager) clearEOFTracking(taskID string) {
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+	delete(nm.eofReceived, taskID)
+}
+
+// SendEOFToDownstream sends EOF control messages to all downstream tasks for a given task
+func (nm *NodeManager) SendEOFToDownstream(taskID string) error {
+	nm.mu.RLock()
+	taskInfo, exists := nm.TaskInfos[taskID]
+	if !exists {
+		nm.mu.RUnlock()
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	task := taskInfo.Task
+	nm.mu.RUnlock()
+
+	if task == nil {
+		return fmt.Errorf("task %s is nil", taskID)
+	}
+
+	if len(task.OutputTargets) == 0 {
+		LogInfo(true, "NodeManager: Task %s: No downstream tasks to send EOF to", taskID)
+		return nil
+	}
+
+	// Send EOF to all downstream tasks
+	var errors []error
+	for downstreamTaskID, downstreamAddr := range task.OutputTargets {
+		_, err := SendEOF(downstreamAddr, downstreamTaskID, taskID)
+		if err != nil {
+			LogError(true, "NodeManager: Task %s: Failed to send EOF to downstream task %s at %s: %v",
+				taskID, downstreamTaskID, downstreamAddr, err)
+			errors = append(errors, fmt.Errorf("downstream task %s: %w", downstreamTaskID, err))
+		} else {
+			LogInfo(true, "NodeManager: Task %s: Sent EOF to downstream task %s at %s",
+				taskID, downstreamTaskID, downstreamAddr)
+		}
+	}
+
+	if len(errors) > 0 {
+		return fmt.Errorf("failed to send EOF to %d downstream tasks: %v", len(errors), errors)
+	}
+
+	return nil
 }
 
 // selectDownstreamTask selects a downstream task based on key hashing
