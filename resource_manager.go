@@ -10,12 +10,12 @@ import (
 // Autoscale performs autoscaling based on metrics.
 func (l *Leader) Autoscale() error {
 	if l.JobSpec == nil || !l.JobSpec.Autoscale {
-		LogInfo(true, "Leader: Autoscale - autoscaling not enabled")
+		LogInfo(false, "Leader: Autoscale - autoscaling not enabled")
 		return nil
 	}
 
 	if l.Topology == nil || len(l.Metrics) == 0 {
-		LogInfo(true, "Leader: Autoscale - no metrics available")
+		LogInfo(false, "Leader: Autoscale - no metrics available")
 		return nil
 	}
 

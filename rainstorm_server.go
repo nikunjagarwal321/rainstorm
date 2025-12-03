@@ -151,7 +151,7 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 			// Duplicate tuple - still send ACK but don't process
 			LogInfo(true, "Rainstorm: Duplicate tuple ID=%s, sending ACK but skipping processing", tuple.ID)
 			// Send ACK for duplicate (idempotent)
-			s.sendACKForTuple(&tuple, task)
+			s.sendACKForTuple(tuple.ID, tuple.SenderID, task)
 			return map[string]interface{}{
 				"success": true,
 				"message": "Duplicate tuple - ACK sent",
@@ -159,11 +159,11 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 		}
 	}
 
-	// Send ACK to sender (if exactly-once is enabled)
-	if task.ExactlyOnce && tuple.SenderID != "" {
-		// Send ACK even if sender is "leader" (leader also maintains sent tuples)
-		s.sendACKForTuple(&tuple, task)
-	}
+	// // Send ACK to sender (if exactly-once is enabled)
+	// if task.ExactlyOnce && tuple.SenderID != "" {
+	// 	// Send ACK even if sender is "leader" (leader also maintains sent tuples)
+	// 	s.sendACKForTuple(tuple.ID, tuple.SenderID, task)
+	// }
 
 	// Write tuple to the task's stdin pipe
 	if taskInfo.Stdin == nil {
@@ -190,21 +190,21 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 	}, nil
 }
 
-// sendACKForTuple sends an ACK for a received tuple
-func (s *Server) sendACKForTuple(tuple *Tuple, task *Task) {
+// sendACKForTuple sends an ACK for a received tuple, given its IDs and task.
+func (s *Server) sendACKForTuple(tupleID string, senderID string, task *Task) {
 	// Find sender address from InputTasks
-	senderAddr, exists := task.InputTasks[tuple.SenderID]
+	senderAddr, exists := task.InputTasks[senderID]
 	if !exists {
-		LogError(true, "Rainstorm: Cannot send ACK - sender %s not found in InputTasks for task %s", tuple.SenderID, task.TaskID)
+		LogError(true, "Rainstorm: Cannot send ACK - sender %s not found in InputTasks for task %s", senderID, task.TaskID)
 		return
 	}
 
 	// Send ACK
-	_, err := SendACK(senderAddr, tuple.ID, task.TaskID)
+	_, err := SendACK(senderAddr, tupleID, task.TaskID)
 	if err != nil {
-		LogError(true, "Rainstorm: Failed to send ACK for tuple ID=%s to sender %s at %s: %v", tuple.ID, tuple.SenderID, senderAddr, err)
+		LogError(true, "Rainstorm: Failed to send ACK for tuple ID=%s to sender %s at %s: %v", tupleID, senderID, senderAddr, err)
 	} else {
-		LogInfo(true, "Rainstorm: Sent ACK for tuple ID=%s to sender %s at %s", tuple.ID, tuple.SenderID, senderAddr)
+		LogInfo(true, "Rainstorm: Sent ACK for tuple ID=%s to sender %s at %s", tupleID, senderID, senderAddr)
 	}
 }
 

@@ -79,7 +79,7 @@ func (ds *DistributedSystemService) ProtocolSwitch(req *ProtocolSwitchRequest, r
 
 // GetFilesMetadata returns filemetadata within that range
 func (ds *DistributedSystemService) GetFilesMetadata(req *GetFilesMetadataRequest, resp *GetFileMetadataResponse) error {
-	LogInfo(true, "Received GetFilesMetadata request with Keyrange : %s - %s ",
+	LogInfo(false, "Received GetFilesMetadata request with Keyrange : %s - %s ",
 		req.KeyStartRange.String(), req.KeyEndRange.String())
 
 	fileNames := GetFilesWithinRange(ds.server.Metadata.Files, &req.KeyStartRange, &req.KeyEndRange)
@@ -90,7 +90,7 @@ func (ds *DistributedSystemService) GetFilesMetadata(req *GetFilesMetadataReques
 	}
 	resp.Metadata = &Metadata{Files: result}
 	resp.Success = true
-	LogInfo(true, "Successfully provided metadata for key range: %s - %s", req.KeyStartRange.String(), req.KeyEndRange.String())
+	LogInfo(false, "Successfully provided metadata for key range: %s - %s", req.KeyStartRange.String(), req.KeyEndRange.String())
 	return nil
 }
 

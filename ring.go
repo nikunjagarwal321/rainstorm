@@ -101,7 +101,7 @@ func GetFilesWithinRange(files map[string]FileMetadata, startRange, endRange *bi
 			}
 		}
 	}
-	LogInfo(true, "Files in range : %s - %s | %v \n", startRange, endRange, result)
+	LogInfo(false, "Files in range : %s - %s | %v \n", startRange, endRange, result)
 	return result
 }
 

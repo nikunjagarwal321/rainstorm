@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -201,31 +202,26 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 
 	// Initialize per-task logs and ExactlyOnceManager only if exactly-once is enabled.
 	// Logs are stored under the task directory on this node.
-	var inputLog, outputLog *os.File
+	var logPath *os.File
 	var exactlyOnceMgr *ExactlyOnceManager = nil
 	if task.ExactlyOnce { // TODO: why do we have it only for exactly once? it should be valid for atleast once as well
 		taskDir := nm.getTaskDirectory(task.TaskID)
 		if err := os.MkdirAll(taskDir, 0755); err != nil {
 			LogError(true, "NodeManager: Failed to create task directory %s for logs: %v", taskDir, err)
 		} else {
-			inputPath := filepath.Join(taskDir, "input.log")   // TODO: move file name to config file
-			outputPath := filepath.Join(taskDir, "output.log") // TODO: Each invocation of RainStorm or RainStorm task should use a new log file.
-
-			var err1, err2 error
+			inputPath := filepath.Join(taskDir, "wal.log") // TODO: move file name to config file
+			var err1 error
 			// Open logs for read/write so ExactlyOnceManager can restore state by reading
 			// existing records and then append new ones.
-			inputLog, err1 = os.OpenFile(inputPath, os.O_CREATE|os.O_RDWR, 0644)
+			logPath, err1 = os.OpenFile(inputPath, os.O_CREATE|os.O_RDWR, 0644)
 			if err1 != nil {
 				LogError(true, "NodeManager: Failed to open input log %s: %v", inputPath, err1)
 			}
-
-			outputLog, err2 = os.OpenFile(outputPath, os.O_CREATE|os.O_RDWR, 0644)
-			if err2 != nil {
-				LogError(true, "NodeManager: Failed to open output log %s: %v", outputPath, err2)
-			}
 		}
 
-		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, inputLog, outputLog)
+		// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
+		// upstream from its background flush loop once WAL is durable.
+		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, logPath, nm, task)
 	}
 	taskInfo := &TaskInfo{
 		TaskID:         task.TaskID,
@@ -884,6 +880,13 @@ func hashKey(key string) uint32 {
 // writeTupleToOutputFile writes a tuple to the output file
 // Multiple tasks in the final stage may write to the same file, so we use append mode
 func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
+	// Do not write EOF control tuples into the final output file.
+	// EOF tuples are used only as control signals within the topology.
+	if (tuple.EOF != nil && *tuple.EOF) || strings.HasPrefix(tuple.ID, "EOF-") {
+		LogInfo(true, "NodeManager: Skipping EOF tuple ID=%s for output file", tuple.ID)
+		return
+	}
+
 	if nm.currentJobSpec == nil || nm.currentJobSpec.DestFile == "" {
 		LogError(true, "NodeManager: Cannot write tuple - DestFile not set in JobSpec")
 		return

@@ -12,9 +12,11 @@ import (
 // retry interval for resending unacked tuples
 const exactlyOnceRetryInterval = 1 * time.Second
 
-// ReceivedTuple tracks a tuple that has been received but not yet processed
+// ReceivedTuple tracks minimal metadata for a received tuple (no full payload),
+// identified only by its ID and sender.
 type ReceivedTuple struct {
-	Tuple           *Tuple
+	TupleID         string
+	SenderID        string
 	ReceivedAt      time.Time
 	Processed       bool // True when all output tuples have been sent
 	ExpectedOutputs int  // Number of output tuples expected (from command process)
@@ -38,19 +40,34 @@ type ExactlyOnceManager struct {
 	mu             sync.RWMutex              // Mutex for thread-safe access
 	isSource       bool                      // True if this is a source task (no received tuples)
 	isFinalStage   bool                      // True if this is the final stage (no sent tuples)
-	inputLog       *os.File                  // input.log for this task (may be nil)
-	outputLog      *os.File                  // output.log for this task (may be nil)
+	// logFile is the single WAL file for this task. It records REC, SENT, ACK
+	// entries for received, sent, and acknowledged tuples.
+	logFile *os.File
+	// writeBuffer keeps JSON-encoded log lines in memory before (or as) they are
+	// written to the WAL file. This can later be used for batched durable writes
+	// or for driving batched ACK decisions.
+	writeBuffer [][]byte
+	pendingAcks []string // List of tuple IDs for which ACK should be sent to the sender
+	// nm and task are used by the background flush loop to send ACKs upstream
+	// via the parent Server once WAL records are durable.
+	nm   *NodeManager
+	task *Task
 }
 
-// NewExactlyOnceManager creates a new exactly-once manager
-func NewExactlyOnceManager(isSource bool, isFinalStage bool, inputLog, outputLog *os.File) *ExactlyOnceManager {
+// NewExactlyOnceManager creates a new exactly-once manager. The nodemanager and
+// task parameters are optional and are only needed for non-source tasks that
+// need to send ACKs upstream after WAL records are durably flushed.
+func NewExactlyOnceManager(isSource bool, isFinalStage bool, logPath *os.File, nm *NodeManager, task *Task) *ExactlyOnceManager {
 	eom := &ExactlyOnceManager{
 		receivedTuples: make(map[string]*ReceivedTuple),
 		sentTuples:     make(map[string]*SentTuple),
 		isSource:       isSource,
 		isFinalStage:   isFinalStage,
-		inputLog:       inputLog,
-		outputLog:      outputLog,
+		logFile:        logPath,
+		writeBuffer:    make([][]byte, 0),
+		pendingAcks:    make([]string, 0),
+		nm:             nm,
+		task:           task,
 	}
 
 	// Best-effort restoration of state from existing logs. This is safe to call
@@ -62,6 +79,10 @@ func NewExactlyOnceManager(isSource bool, isFinalStage bool, inputLog, outputLog
 	// This only runs for non-final stages (since final stage tasks don't send).
 	if !eom.isFinalStage {
 		eom.startRetryLoop()
+	}
+	// Start background WAL flush + ACK loop for tasks that receive tuples.
+	if !eom.isSource && eom.nm != nil && eom.task != nil {
+		eom.startAckFlushLoop()
 	}
 
 	return eom
@@ -86,7 +107,8 @@ func (eom *ExactlyOnceManager) AddReceivedTuple(tuple *Tuple) bool {
 
 	// Add to received tuples
 	rt := &ReceivedTuple{
-		Tuple:           tuple,
+		TupleID:         tuple.ID,
+		SenderID:        tuple.SenderID,
 		ReceivedAt:      time.Now(),
 		Processed:       false,
 		ExpectedOutputs: 0, // Will be set when command process reports output count
@@ -94,8 +116,8 @@ func (eom *ExactlyOnceManager) AddReceivedTuple(tuple *Tuple) bool {
 	}
 	eom.receivedTuples[tuple.ID] = rt
 
-	// Write a REC record to input.log (one JSON object per line).
-	eom.logRecord(eom.inputLog, "REC", tuple.ID, rt)
+	// Write a REC record to the unified exactly-once log (inputLog).
+	eom.logRecord(eom.logFile, "REC", tuple.ID, rt)
 
 	LogInfo(true, "ExactlyOnce: Added received tuple ID=%s (total received: %d)", tuple.ID, len(eom.receivedTuples))
 	return true
@@ -127,10 +149,7 @@ func (eom *ExactlyOnceManager) SetExpectedOutputCount(tupleID string, count int)
 			// for filter tasks, no outputs are expected
 			// No outputs expected - mark as processed immediately
 			receivedTuple.Processed = true
-
-			// Write a PROC record for this input.
-			eom.logRecord(eom.inputLog, "PROC", tupleID, nil)
-
+			eom.pendingAcks = append(eom.pendingAcks, tupleID)
 			LogInfo(true, "ExactlyOnce: Marked received tuple ID=%s as processed (0 outputs expected)", tupleID)
 			return true
 		}
@@ -159,10 +178,7 @@ func (eom *ExactlyOnceManager) IncrementOutputCount(tupleID string) bool {
 		// Check if all outputs have been sent
 		if receivedTuple.ExpectedOutputs > 0 && receivedTuple.OutputCount >= receivedTuple.ExpectedOutputs {
 			receivedTuple.Processed = true
-
-			// Write a PROC record to input.log to mark this input as fully processed.
-			eom.logRecord(eom.inputLog, "PROC", tupleID, nil)
-
+			eom.pendingAcks = append(eom.pendingAcks, tupleID)
 			LogInfo(true, "ExactlyOnce: Marked received tuple ID=%s as processed (all %d outputs sent)",
 				tupleID, receivedTuple.OutputCount)
 			return true
@@ -193,8 +209,8 @@ func (eom *ExactlyOnceManager) AddSentTuple(tuple *Tuple, originalID string, des
 	}
 	eom.sentTuples[tuple.ID] = st
 
-	// Write a SENT record to the output.log (one JSON object per line).
-	eom.logRecord(eom.outputLog, "SENT", tuple.ID, st)
+	// Write a SENT record to the logFile
+	eom.logRecord(eom.logFile, "SENT", tuple.ID, st)
 
 	LogInfo(true, "ExactlyOnce: Added sent tuple ID=%s (original: %s, destination: %s, total sent: %d)",
 		tuple.ID, originalID, destination, len(eom.sentTuples))
@@ -213,8 +229,8 @@ func (eom *ExactlyOnceManager) RemoveSentTuple(tupleID string) {
 		LogInfo(true, "ExactlyOnce: Removing sent tuple ID=%s (original: %s) after ACK", tupleID, sentTuple.OriginalID)
 		delete(eom.sentTuples, tupleID)
 
-		// Write an ACK record to output.log.
-		eom.logRecord(eom.outputLog, "ACK", tupleID, nil)
+		// Write an ACK record to the logFile
+		eom.logRecord(eom.logFile, "ACK", tupleID, nil)
 	} else {
 		LogError(true, "ExactlyOnce: Cannot remove sent tuple ID=%s - not found", tupleID)
 	}
@@ -234,12 +250,15 @@ func (eom *ExactlyOnceManager) GetSentTuple(tupleID string) (*SentTuple, bool) {
 }
 
 // restoreFromLogs reconstructs receivedTuples and sentTuples from existing
-// input/output logs. It assumes logs contain JSON lines written via logRecord.
+// logs. It assumes logs contain JSON lines written via logRecord, possibly in
+// a single unified log (inputLog) or in legacy split logs (input/output).
 func (eom *ExactlyOnceManager) restoreFromLogs() {
-	// Restore received tuples and processed status from input.log.
-	if eom.inputLog != nil && !eom.isSource {
-		if _, err := eom.inputLog.Seek(0, io.SeekStart); err == nil {
-			scanner := bufio.NewScanner(eom.inputLog)
+	// Restore tuples and state from the logFile. This logFile may
+	// contain REC (received), SENT (sent downstream), and ACK (acknowledged)
+	// records for tuples.
+	if eom.logFile != nil && !eom.isSource {
+		if _, err := eom.logFile.Seek(0, io.SeekStart); err == nil {
+			scanner := bufio.NewScanner(eom.logFile)
 			for scanner.Scan() {
 				var rec struct {
 					Type    string          `json:"type"`
@@ -260,57 +279,30 @@ func (eom *ExactlyOnceManager) restoreFromLogs() {
 					}
 					// Store by tuple ID; overwrite if duplicate REC appears later.
 					eom.receivedTuples[rec.TupleID] = &rt
-				case "PROC":
-					if rt, ok := eom.receivedTuples[rec.TupleID]; ok {
-						rt.Processed = true
-					}
-				}
-			}
-			if err := scanner.Err(); err != nil {
-				LogError(true, "ExactlyOnce: Error scanning input.log: %v", err)
-			}
-			// Move to end for future appends.
-			_, _ = eom.inputLog.Seek(0, io.SeekEnd)
-
-			LogInfo(true, "ExactlyOnce: Restored %d received tuples from input.log", len(eom.receivedTuples))
-		}
-	}
-
-	// Restore sent tuples that still need ACKs from output.log.
-	if eom.outputLog != nil && !eom.isFinalStage {
-		if _, err := eom.outputLog.Seek(0, io.SeekStart); err == nil {
-			scanner := bufio.NewScanner(eom.outputLog)
-			for scanner.Scan() {
-				var rec struct {
-					Type    string          `json:"type"`
-					TupleID string          `json:"tuple_id"`
-					Payload json.RawMessage `json:"payload,omitempty"`
-				}
-				if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
-					LogError(true, "ExactlyOnce: Failed to unmarshal output.log record: %v", err)
-					continue
-				}
-
-				switch rec.Type {
 				case "SENT":
+					// SENT may also appear in the unified log in newer versions.
 					var st SentTuple
 					if err := json.Unmarshal(rec.Payload, &st); err != nil {
 						LogError(true, "ExactlyOnce: Failed to unmarshal SENT payload for tuple %s: %v", rec.TupleID, err)
 						continue
 					}
 					eom.sentTuples[rec.TupleID] = &st
-					// TODO: check for corner condition if we want to delete or just keep update status
 				case "ACK":
+					// Drop from sentTuples on ACK.
 					delete(eom.sentTuples, rec.TupleID)
 				}
 			}
 			if err := scanner.Err(); err != nil {
-				LogError(true, "ExactlyOnce: Error scanning output.log: %v", err)
+				LogError(true, "ExactlyOnce: Error scanning input.log: %v", err)
 			}
 			// Move to end for future appends.
-			_, _ = eom.outputLog.Seek(0, io.SeekEnd)
+			_, _ = eom.logFile.Seek(0, io.SeekEnd)
 
-			LogInfo(true, "ExactlyOnce: Restored %d pending sent tuples from output.log", len(eom.sentTuples))
+			// Only log if we actually restored something from the log.
+			if len(eom.receivedTuples) > 0 || len(eom.sentTuples) > 0 {
+				LogInfo(true, "ExactlyOnce: Restored %d received tuples and %d pending sent tuples from log",
+					len(eom.receivedTuples), len(eom.sentTuples))
+			}
 		}
 	}
 }
@@ -335,9 +327,79 @@ func (eom *ExactlyOnceManager) logRecord(f *os.File, recType string, tupleID str
 		LogError(true, "ExactlyOnce: Failed to marshal %s log record (ID=%s): %v", recType, tupleID, err)
 		return
 	}
-	if _, err := f.Write(append(data, '\n')); err != nil {
-		LogError(true, "ExactlyOnce: Failed to write %s record to log (ID=%s): %v", recType, tupleID, err)
-	}
+
+	// Prepare the actual log line (JSON + newline) and place it into the in-memory
+	// write buffer. The buffer will be written and fsynced in batches when
+	// FlushAndGetPendingAcks is invoked.
+	line := append(data, '\n')
+	eom.writeBuffer = append(eom.writeBuffer, line)
+}
+
+// startAckFlushLoop starts a background goroutine that, once per second,
+// flushes any buffered WAL records to disk and then sends ACKs for all
+// fully-processed tuples via ackCallback.
+func (eom *ExactlyOnceManager) startAckFlushLoop() {
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			eom.mu.Lock()
+
+			if eom.logFile == nil {
+				// Nothing we can do; clear state and continue.
+				eom.writeBuffer = eom.writeBuffer[:0]
+				eom.pendingAcks = eom.pendingAcks[:0]
+				eom.mu.Unlock()
+				continue
+			}
+
+			// If there is nothing to flush or ACK, skip this tick.
+			if len(eom.writeBuffer) == 0 && len(eom.pendingAcks) == 0 {
+				eom.mu.Unlock()
+				continue
+			}
+
+			// Write all buffered WAL lines in one batch.
+			for _, line := range eom.writeBuffer {
+				if _, err := eom.logFile.Write(line); err != nil {
+					LogError(true, "ExactlyOnce: Failed to write log line during flush: %v", err)
+				}
+			}
+
+			// Ensure durability before sending ACKs.
+			if len(eom.writeBuffer) > 0 {
+				if err := eom.logFile.Sync(); err != nil {
+					LogError(true, "ExactlyOnce: Failed to sync WAL file during flush: %v", err)
+					// On sync failure, keep pending state so we can retry later.
+					eom.mu.Unlock()
+					continue
+				}
+			}
+
+			// Snapshot IDs to ACK, then clear in-memory state.
+			ids := append([]string(nil), eom.pendingAcks...)
+			eom.writeBuffer = eom.writeBuffer[:0]
+			eom.pendingAcks = eom.pendingAcks[:0]
+			eom.mu.Unlock()
+
+			// Send ACKs outside the lock.
+			if eom.nm != nil && eom.nm.server != nil && eom.task != nil {
+				for _, id := range ids {
+					// Look up the received tuple metadata to recover sender information.
+					eom.mu.RLock()
+					rt, ok := eom.receivedTuples[id]
+					eom.mu.RUnlock()
+					if !ok || rt == nil || rt.SenderID == "" {
+						continue
+					}
+					// Send each ACK in its own goroutine so slow network I/O does not
+					// block the flush loop.
+					go eom.nm.server.sendACKForTuple(rt.TupleID, rt.SenderID, eom.task)
+				}
+			}
+		}
+	}()
 }
 
 // RetryPendingSends iterates over sentTuples and retries any tuple whose last
@@ -368,7 +430,7 @@ func (eom *ExactlyOnceManager) RetryPendingSends(retryInterval time.Duration, se
 		if err := send(st); err != nil {
 			LogError(true, "ExactlyOnce: Retry send failed for tuple ID=%s to %s: %v", st.Tuple.ID, st.Destination, err)
 		} else {
-			LogInfo(false, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, st.Destination)
+			LogInfo(true, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, st.Destination)
 		}
 	}
 }
