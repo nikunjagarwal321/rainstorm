@@ -200,28 +200,12 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 	// Determine if this is final stage
 	isFinalStage := nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages
 
-	// Initialize per-task logs and ExactlyOnceManager only if exactly-once is enabled.
-	// Logs are stored under the task directory on this node.
-	var logPath *os.File
+	// Initialize ExactlyOnceManager only if exactly-once is enabled.
 	var exactlyOnceMgr *ExactlyOnceManager = nil
 	if task.ExactlyOnce { // TODO: why do we have it only for exactly once? it should be valid for atleast once as well
-		taskDir := nm.getTaskDirectory(task.TaskID)
-		if err := os.MkdirAll(taskDir, 0755); err != nil {
-			LogError(true, "NodeManager: Failed to create task directory %s for logs: %v", taskDir, err)
-		} else {
-			inputPath := filepath.Join(taskDir, "wal.log") // TODO: move file name to config file
-			var err1 error
-			// Open logs for read/write so ExactlyOnceManager can restore state by reading
-			// existing records and then append new ones.
-			logPath, err1 = os.OpenFile(inputPath, os.O_CREATE|os.O_RDWR, 0644)
-			if err1 != nil {
-				LogError(true, "NodeManager: Failed to open input log %s: %v", inputPath, err1)
-			}
-		}
-
 		// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
 		// upstream from its background flush loop once WAL is durable.
-		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, logPath, nm, task)
+		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, nm, task)
 	}
 	taskInfo := &TaskInfo{
 		TaskID:         task.TaskID,
@@ -461,19 +445,6 @@ func (nm *NodeManager) collectAndSendMetrics() {
 // The command reads tuples from stdin and writes output tuples to stdout
 // Returns process, PID, stdin pipe writer, and stdout pipe reader
 func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceDir string, inputRate int) (*os.Process, int, io.WriteCloser, io.ReadCloser, error) {
-	taskDir := nm.getTaskDirectory(task.TaskID)
-
-	// Convert to absolute path to avoid issues with relative paths in child process
-	absTaskDir, err := filepath.Abs(taskDir)
-	if err != nil {
-		return nil, 0, nil, nil, fmt.Errorf("failed to get absolute path for task directory: %w", err)
-	}
-
-	// Create the task directory if it doesn't exist
-	if err := os.MkdirAll(absTaskDir, 0755); err != nil {
-		return nil, 0, nil, nil, fmt.Errorf("failed to create task directory %s: %w", absTaskDir, err)
-	}
-
 	// Convert executable path to absolute path
 	// This is necessary because cmd.Dir changes the working directory to the task directory
 	absExePath := stageOp.Exe
@@ -509,7 +480,6 @@ func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceD
 	}
 
 	// Set up process attributes
-	cmd.Dir = absTaskDir
 	cmd.Stderr = os.Stderr // TODO: Redirect to task log file
 	// cmd.Stdin and cmd.Stdout are set via pipes above
 
@@ -527,17 +497,6 @@ func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceD
 	LogInfo(true, "NodeManager: Started command process for task %s with PID=%d (exe: %s)", task.TaskID, pid, stageOp.Exe)
 
 	return process, pid, stdinPipe, stdoutPipe, nil
-}
-
-// getTaskDirectory returns the directory path for a task
-func (nm *NodeManager) getTaskDirectory(taskID string) string {
-	// Use server's LocalDirectory as base, create tasks subdirectory
-	baseDir := nm.server.LocalDirectory
-	if baseDir == "" {
-		// Fallback if LocalDirectory not set
-		baseDir = "./localdirectory"
-	}
-	return filepath.Join(baseDir, "tasks", taskID)
 }
 
 // GetTaskInfo returns task info by ID

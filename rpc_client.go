@@ -44,7 +44,7 @@ func makeRPCCall(address string, method string, params interface{}, result inter
 	}
 
 	// Read response
-	buffer := make([]byte, 4096)
+	buffer := make([]byte, 64*1024)
 	n, err := conn.Read(buffer)
 	if err != nil {
 		return fmt.Errorf("read error: %w", err)

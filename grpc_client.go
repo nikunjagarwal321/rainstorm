@@ -189,6 +189,6 @@ func (s *Server) SendAppendToNode(targetAddr string, data []byte, appendInfo App
 		return fmt.Errorf("append upload failed: %s", status.GetMessage())
 	}
 
-	ConsolePrintf("Append sent to %s (gRPC: %s): %s\n", targetAddr, grpcAddr, status.GetMessage())
+	LogInfo(true, "Append sent to %s (gRPC: %s): %s\n", targetAddr, grpcAddr, status.GetMessage())
 	return nil
 }

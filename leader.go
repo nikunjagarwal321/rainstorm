@@ -534,9 +534,9 @@ func (l *Leader) StartStreaming() error {
 
 	l.mu.Lock()
 	if l.ExactlyOnceMgr == nil {
-		// Leader is a source (isSource=true) and not final stage (isFinalStage=false)
-		// No log files needed for leader since it's just tracking sent tuples
-		l.ExactlyOnceMgr = NewExactlyOnceManager(true, false, nil, nil, nil)
+		// Leader is a source (isSource=true) and not final stage (isFinalStage=false).
+		// No WAL file name is needed for the leader since it's just tracking sent tuples.
+		l.ExactlyOnceMgr = NewExactlyOnceManager(true, false, nil, nil)
 		LogInfo(true, "Leader: Initialized ExactlyOnceManager for source streaming")
 	}
 	l.mu.Unlock()

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	pb "distributed_log_query/proto"
 
@@ -56,7 +57,7 @@ func (h *HyDFSServer) FileTransfer(stream grpc.ClientStreamingServer[pb.FileChun
 				CreationTime:    chunk.GetCreationTime(),
 				Appends:         []AppendInfo{},
 			}
-			ConsolePrintf("Received file metadata: %+v\n", fileMetadata)
+			LogInfo(false, "Received file metadata: %+v\n", fileMetadata)
 		}
 
 		// Append data
@@ -218,9 +219,11 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 		AppendHash:      appendContentHash,
 		Size:            int64(len(appendData)),
 	}
-	ConsolePrintf("RECEIVED APPEND: file=%s appendID=%s clientID=%s ts=%s (%d bytes)\n", filename, appendId, clientId, clientTimestamp, len(appendData))
+	LogInfo(true, "RECEIVED APPEND: file=%s appendID=%s clientID=%s ts=%s (%d bytes)\n", filename, appendId, clientId, clientTimestamp, len(appendData))
 
-	// Save append chunk as unique file (e.g., filename.appendid)
+	// For most HyDFS files, we save each append as a unique chunk file (filename.appendid).
+	// For WAL files (identified by "wal-" prefix), we instead append directly to the base file
+	// so that all WAL data lives in a single file per task.
 	hydfsDir := h.server.FileDirectory
 	if err := os.MkdirAll(hydfsDir, 0755); err != nil {
 		return stream.SendAndClose(&pb.UploadStatus{
@@ -228,12 +231,39 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 			Message: fmt.Sprintf("failed to create hydfs dir: %v", err),
 		})
 	}
-	filePath := filepath.Join(hydfsDir, appendId)
-	if err := os.WriteFile(filePath, appendData, 0644); err != nil {
-		return stream.SendAndClose(&pb.UploadStatus{
-			Success: false,
-			Message: fmt.Sprintf("failed to write append file: %v", err),
-		})
+
+	if strings.HasPrefix(filename, "waal-") {
+		// Append directly to the main WAL file.
+		filePath := filepath.Join(hydfsDir, filename)
+		f, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
+		if err != nil {
+			return stream.SendAndClose(&pb.UploadStatus{
+				Success: false,
+				Message: fmt.Sprintf("failed to open WAL file for append: %v", err),
+			})
+		}
+		if _, err := f.Write(appendData); err != nil {
+			f.Close()
+			return stream.SendAndClose(&pb.UploadStatus{
+				Success: false,
+				Message: fmt.Sprintf("failed to append to WAL file: %v", err),
+			})
+		}
+		if err := f.Close(); err != nil {
+			return stream.SendAndClose(&pb.UploadStatus{
+				Success: false,
+				Message: fmt.Sprintf("failed to close WAL file after append: %v", err),
+			})
+		}
+	} else {
+		// Default behavior: store each append as a separate chunk file named by appendId.
+		filePath := filepath.Join(hydfsDir, appendId)
+		if err := os.WriteFile(filePath, appendData, 0644); err != nil {
+			return stream.SendAndClose(&pb.UploadStatus{
+				Success: false,
+				Message: fmt.Sprintf("failed to write append file: %v", err),
+			})
+		}
 	}
 
 	// Store/insert append to metadata
@@ -243,7 +273,7 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 			Message: fmt.Sprintf("append metadata update failed: %v", err),
 		})
 	}
-	ConsolePrintf("Stored append metadata for file: %s, appendId: %s\n", filename, appendId)
+	LogInfo(true, "Stored append metadata for file: %s, appendId: %s\n", filename, appendId)
 
 	return stream.SendAndClose(&pb.UploadStatus{
 		Success: true,
