@@ -44,7 +44,7 @@ func makeRPCCall(address string, method string, params interface{}, result inter
 	}
 
 	// Read response
-	buffer := make([]byte, 4096)
+	buffer := make([]byte, 64*1024)
 	n, err := conn.Read(buffer)
 	if err != nil {
 		return fmt.Errorf("read error: %w", err)
@@ -272,5 +272,19 @@ func CallReportMetrics(address string, report *NodeMetricsReport, server *Server
 	var resp ReportMetricsResponse
 	LogInfo(false, "Making ReportMetrics call to leader %s from node %s", address, report.NodeID)
 	err := makeRPCCall(address, "ReportMetrics", req, &resp, server)
+	return &resp, err
+}
+
+// CallMergeWal makes an RPC call to merge the WAL of a killed task into the
+// WAL of a surviving task on a specific node. This is used by the leader
+// during autoscale scale-down.
+func CallMergeWal(address string, oldTaskID string, keepTaskID string, server *Server) (*MergeWalResponse, error) {
+	req := &MergeWalRequest{
+		OldTaskID:  oldTaskID,
+		KeepTaskID: keepTaskID,
+	}
+	var resp MergeWalResponse
+	LogInfo(true, "Making MergeWal call to %s: oldTaskID=%s, keepTaskID=%s", address, oldTaskID, keepTaskID)
+	err := makeRPCCall(address, "MergeWal", req, &resp, server)
 	return &resp, err
 }

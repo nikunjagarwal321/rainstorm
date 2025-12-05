@@ -194,6 +194,19 @@ type ReportMetricsResponse struct {
 	Message string `json:"message"`
 }
 
+// MergeWalRequest requests that a node merge the WAL of a killed task into
+// the WAL of a surviving task in the same stage. This is used during
+// autoscaling scale-down to preserve at-least-once semantics.
+type MergeWalRequest struct {
+	OldTaskID  string `json:"old_task_id"`  // Task ID being removed
+	KeepTaskID string `json:"keep_task_id"` // Task ID that will own the merged WAL
+}
+
+type MergeWalResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
 // TaskProcessInfo represents basic runtime information about a task process on a node.
 type TaskProcessInfo struct {
 	TaskID string `json:"task_id"` // Task identifier

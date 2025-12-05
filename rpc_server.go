@@ -79,7 +79,7 @@ func (ds *DistributedSystemService) ProtocolSwitch(req *ProtocolSwitchRequest, r
 
 // GetFilesMetadata returns filemetadata within that range
 func (ds *DistributedSystemService) GetFilesMetadata(req *GetFilesMetadataRequest, resp *GetFileMetadataResponse) error {
-	LogInfo(true, "Received GetFilesMetadata request with Keyrange : %s - %s ",
+	LogInfo(false, "Received GetFilesMetadata request with Keyrange : %s - %s ",
 		req.KeyStartRange.String(), req.KeyEndRange.String())
 
 	fileNames := GetFilesWithinRange(ds.server.Metadata.Files, &req.KeyStartRange, &req.KeyEndRange)
@@ -90,7 +90,7 @@ func (ds *DistributedSystemService) GetFilesMetadata(req *GetFilesMetadataReques
 	}
 	resp.Metadata = &Metadata{Files: result}
 	resp.Success = true
-	LogInfo(true, "Successfully provided metadata for key range: %s - %s", req.KeyStartRange.String(), req.KeyEndRange.String())
+	LogInfo(false, "Successfully provided metadata for key range: %s - %s", req.KeyStartRange.String(), req.KeyEndRange.String())
 	return nil
 }
 
@@ -146,6 +146,32 @@ func (ds *DistributedSystemService) UpdateAppendOrder(req *UpdateAppendOrderRequ
 	resp.Success = true
 	resp.Message = fmt.Sprintf("Append order updated for file %s", req.FileName)
 	LogInfo(true, "UpdateAppendOrder completed: %s", resp.Message)
+	return nil
+}
+
+// MergeWal handles RPC call to merge the WAL of a killed task into the WAL
+// of a surviving task on this node. It delegates to the NodeManager.
+func (ds *DistributedSystemService) MergeWal(req *MergeWalRequest, resp *MergeWalResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "server or NodeManager is nil"
+		return nil
+	}
+
+	if req.OldTaskID == "" || req.KeepTaskID == "" {
+		resp.Success = false
+		resp.Message = "old_task_id or keep_task_id is empty"
+		return nil
+	}
+
+	if err := ds.server.NodeManager.MergeWalForTask(req.OldTaskID, req.KeepTaskID); err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("MergeWalForTask failed: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = fmt.Sprintf("Merged WAL from %s into %s", req.OldTaskID, req.KeepTaskID)
 	return nil
 }
 
@@ -470,6 +496,16 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		}
 		var resp ListTasksResponse
 		rpcErr = service.ListTasks(&req, &resp)
+		result = resp
+
+	case "MergeWal":
+		var req MergeWalRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp MergeWalResponse
+		rpcErr = service.MergeWal(&req, &resp)
 		result = resp
 
 	default:

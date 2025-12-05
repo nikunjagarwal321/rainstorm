@@ -13,12 +13,13 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-const metricsCollectionInterval = 1 * time.Second
+const metricsCollectionInterval = 2 * time.Second
 
 // TaskMetrics represents metrics for a task
 type TaskMetrics struct {
@@ -199,33 +200,12 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 	// Determine if this is final stage
 	isFinalStage := nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages
 
-	// Initialize per-task logs and ExactlyOnceManager only if exactly-once is enabled.
-	// Logs are stored under the task directory on this node.
-	var inputLog, outputLog *os.File
+	// Initialize ExactlyOnceManager only if exactly-once or autoscale is enabled.
 	var exactlyOnceMgr *ExactlyOnceManager = nil
-	if task.ExactlyOnce { // TODO: why do we have it only for exactly once? it should be valid for atleast once as well
-		taskDir := nm.getTaskDirectory(task.TaskID)
-		if err := os.MkdirAll(taskDir, 0755); err != nil {
-			LogError(true, "NodeManager: Failed to create task directory %s for logs: %v", taskDir, err)
-		} else {
-			inputPath := filepath.Join(taskDir, "input.log")   // TODO: move file name to config file
-			outputPath := filepath.Join(taskDir, "output.log") // TODO: Each invocation of RainStorm or RainStorm task should use a new log file.
-
-			var err1, err2 error
-			// Open logs for read/write so ExactlyOnceManager can restore state by reading
-			// existing records and then append new ones.
-			inputLog, err1 = os.OpenFile(inputPath, os.O_CREATE|os.O_RDWR, 0644)
-			if err1 != nil {
-				LogError(true, "NodeManager: Failed to open input log %s: %v", inputPath, err1)
-			}
-
-			outputLog, err2 = os.OpenFile(outputPath, os.O_CREATE|os.O_RDWR, 0644)
-			if err2 != nil {
-				LogError(true, "NodeManager: Failed to open output log %s: %v", outputPath, err2)
-			}
-		}
-
-		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, inputLog, outputLog)
+	if task.ExactlyOnce || task.AutoscaleMode {
+		// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
+		// upstream from its background flush loop once WAL is durable.
+		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, nm, task)
 	}
 	taskInfo := &TaskInfo{
 		TaskID:         task.TaskID,
@@ -465,19 +445,6 @@ func (nm *NodeManager) collectAndSendMetrics() {
 // The command reads tuples from stdin and writes output tuples to stdout
 // Returns process, PID, stdin pipe writer, and stdout pipe reader
 func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceDir string, inputRate int) (*os.Process, int, io.WriteCloser, io.ReadCloser, error) {
-	taskDir := nm.getTaskDirectory(task.TaskID)
-
-	// Convert to absolute path to avoid issues with relative paths in child process
-	absTaskDir, err := filepath.Abs(taskDir)
-	if err != nil {
-		return nil, 0, nil, nil, fmt.Errorf("failed to get absolute path for task directory: %w", err)
-	}
-
-	// Create the task directory if it doesn't exist
-	if err := os.MkdirAll(absTaskDir, 0755); err != nil {
-		return nil, 0, nil, nil, fmt.Errorf("failed to create task directory %s: %w", absTaskDir, err)
-	}
-
 	// Convert executable path to absolute path
 	// This is necessary because cmd.Dir changes the working directory to the task directory
 	absExePath := stageOp.Exe
@@ -513,7 +480,6 @@ func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceD
 	}
 
 	// Set up process attributes
-	cmd.Dir = absTaskDir
 	cmd.Stderr = os.Stderr // TODO: Redirect to task log file
 	// cmd.Stdin and cmd.Stdout are set via pipes above
 
@@ -531,17 +497,6 @@ func (nm *NodeManager) startCommandProcess(task *Task, stageOp *StageOp, sourceD
 	LogInfo(true, "NodeManager: Started command process for task %s with PID=%d (exe: %s)", task.TaskID, pid, stageOp.Exe)
 
 	return process, pid, stdinPipe, stdoutPipe, nil
-}
-
-// getTaskDirectory returns the directory path for a task
-func (nm *NodeManager) getTaskDirectory(taskID string) string {
-	// Use server's LocalDirectory as base, create tasks subdirectory
-	baseDir := nm.server.LocalDirectory
-	if baseDir == "" {
-		// Fallback if LocalDirectory not set
-		baseDir = "./localdirectory"
-	}
-	return filepath.Join(baseDir, "tasks", taskID)
 }
 
 // GetTaskInfo returns task info by ID
@@ -647,7 +602,7 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 
 		// Set expected output count based on array length
 		outputCount := len(outputTuples)
-		if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+		if taskInfo.ExactlyOnceMgr != nil {
 			taskInfo.ExactlyOnceMgr.SetExpectedOutputCount(originalID, outputCount)
 		}
 
@@ -661,7 +616,7 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			nm.forwardTupleToDownstream(task, taskInfo, tuple, originalID)
 
 			// Increment output count for the original tuple
-			if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+			if taskInfo.ExactlyOnceMgr != nil {
 				taskInfo.ExactlyOnceMgr.IncrementOutputCount(originalID)
 			}
 		}
@@ -722,7 +677,7 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 	// Note: We don't mark as processed here - that happens when all outputs are sent
 	// (handled by IncrementOutputCount in readTaskOutput)
 	var exactlyOnceMgr *ExactlyOnceManager
-	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+	if taskInfo.ExactlyOnceMgr != nil {
 		exactlyOnceMgr = taskInfo.ExactlyOnceMgr
 	}
 	_, err := SendTuple(selectedAddr, &forwardTuple, exactlyOnceMgr, originalID)
@@ -737,6 +692,64 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 
 	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
 		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)
+}
+
+// MergeWalForTask merges the WAL of a killed task into the WAL of a surviving
+// task on this node. It does this purely via existing HyDFS operations:
+//  1. GET the old task's WAL file from HyDFS to this node
+//  2. Use the existing HyDFS append path (handleAppend) to append that local
+//     file as a single append into the surviving task's WAL file in HyDFS.
+func (nm *NodeManager) MergeWalForTask(oldTaskID, keepTaskID string) error {
+	if nm.server == nil {
+		return fmt.Errorf("server is nil")
+	}
+
+	if oldTaskID == "" || keepTaskID == "" {
+		return fmt.Errorf("oldTaskID or keepTaskID is empty")
+	}
+
+	oldWalHyDFS := "wal-" + oldTaskID + ".log"
+	keepWalHyDFS := "wal-" + keepTaskID + ".log"
+
+	LogInfo(true, "NodeManager: Merging WAL %s into %s", oldWalHyDFS, keepWalHyDFS)
+
+	// Step 1: GET old WAL from HyDFS to this node using existing HyDFS get path.
+	// This will download wal-oldTaskID.log into the node's LocalDirectory.
+	nm.server.handleGet(oldWalHyDFS, oldWalHyDFS)
+
+	// Step 2: Use existing HyDFS append API to append srcPath into keepWalHyDFS.
+	localDir := nm.server.LocalDirectory
+	if localDir == "" {
+		localDir = "."
+	}
+
+	srcPath := filepath.Join(localDir, oldWalHyDFS)
+
+	// If the source file doesn't exist (e.g., WAL was never created), just log and return.
+	if _, err := os.Stat(srcPath); err != nil {
+		if os.IsNotExist(err) {
+			LogInfo(true, "NodeManager: No WAL file %s found to merge (nothing to do)", srcPath)
+			return nil
+		}
+		return fmt.Errorf("failed to stat WAL file %s: %w", srcPath, err)
+	}
+
+	// Merge the old WAL's REC/SENT/ACK records into the surviving task's
+	// ExactlyOnceManager in-memory state, if available.
+	nm.mu.RLock()
+	keepTaskInfo, exists := nm.TaskInfos[keepTaskID]
+	nm.mu.RUnlock()
+	if exists && keepTaskInfo != nil && keepTaskInfo.ExactlyOnceMgr != nil {
+		LogInfo(true, "NodeManager: Merging in-memory exactly-once state for keep task %s from WAL %s", keepTaskID, srcPath)
+		keepTaskInfo.ExactlyOnceMgr.mergeStateFromLocalWal(srcPath)
+	} else {
+		LogInfo(true, "NodeManager: No ExactlyOnceMgr for keep task %s; skipping in-memory state merge", keepTaskID)
+	}
+
+	LogInfo(true, "NodeManager: Appending merged WAL file %s into HyDFS file %s", srcPath, keepWalHyDFS)
+	nm.server.handleAppend(srcPath, keepWalHyDFS)
+
+	return nil
 }
 
 // recordEOFReceived records that an EOF was received from an upstream task
@@ -856,22 +869,55 @@ func (nm *NodeManager) selectDownstreamTask(task *Task, key string) (string, str
 	return selectedTaskID, selectedAddr
 }
 
-// selectTaskByKey selects a task from a list of tasks based on key hashing
-// This is a shared function used by both leader and nodemanager for routing
+// selectTaskByKey selects a task from a list of tasks based on key hashing.
+// When autoscale is enabled and a leader is present, this function will use
+// the leader's current topology and task statuses to determine the current
+// set of running stage-1 tasks, so that routing reflects dynamic autoscaling.
+// Otherwise, it falls back to the provided tasks slice.
 func selectTaskByKey(key string, tasks []*Task) *Task {
-	if len(tasks) == 0 {
+	candidates := tasks
+
+	// If we have a leader with autoscale enabled, prefer the current set of
+	// running stage-1 tasks from the leader's topology.
+	if globalServer != nil && globalServer.Leader != nil {
+		l := globalServer.Leader
+		l.mu.RLock()
+		job := l.JobSpec
+		topology := l.Topology
+		taskStatuses := l.TaskStatuses
+		l.mu.RUnlock()
+
+		if job != nil && job.Autoscale && topology != nil {
+			dynamic := make([]*Task, 0)
+			for _, t := range topology.Tasks {
+				if t.Stage != 1 {
+					continue
+				}
+				// Prefer tasks that are reported as running when status is known.
+				if status, ok := taskStatuses[t.TaskID]; ok && status != TaskRunning {
+					continue
+				}
+				dynamic = append(dynamic, t)
+			}
+			if len(dynamic) > 0 {
+				candidates = dynamic
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
 		return nil
 	}
 
 	// Sort tasks by TaskID for deterministic routing
-	sort.Slice(tasks, func(i, j int) bool {
-		return tasks[i].TaskID < tasks[j].TaskID
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].TaskID < candidates[j].TaskID
 	})
 
 	// Hash the key and select task using modulo
 	hash := hashKey(key)
-	selectedIndex := int(hash) % len(tasks)
-	return tasks[selectedIndex]
+	selectedIndex := int(hash) % len(candidates)
+	return candidates[selectedIndex]
 }
 
 // hashKey hashes a key string to a uint32 value for routing
@@ -884,6 +930,13 @@ func hashKey(key string) uint32 {
 // writeTupleToOutputFile writes a tuple to the output file
 // Multiple tasks in the final stage may write to the same file, so we use append mode
 func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
+	// Do not write EOF control tuples into the final output file.
+	// EOF tuples are used only as control signals within the topology.
+	if (tuple.EOF != nil && *tuple.EOF) || strings.HasPrefix(tuple.ID, "EOF-") {
+		LogInfo(true, "NodeManager: Skipping EOF tuple ID=%s for output file", tuple.ID)
+		return
+	}
+
 	if nm.currentJobSpec == nil || nm.currentJobSpec.DestFile == "" {
 		LogError(true, "NodeManager: Cannot write tuple - DestFile not set in JobSpec")
 		return

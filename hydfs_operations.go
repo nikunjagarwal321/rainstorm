@@ -565,3 +565,141 @@ func (s *Server) executeMergeForAllFiles() {
 
 	}
 }
+
+// AppendOrCreateFromBuffer writes a WAL or log buffer directly to HyDFS.
+// It first checks if the HyDFS file exists using GetFileMetadata (LS-style check).
+// If the file does not exist, it creates it with the provided buffer contents.
+// If it exists, it appends the buffer contents as a new append.
+func (s *Server) AppendOrCreateFromBuffer(hyDFSfilename string, data []byte) {
+	// If there is nothing to write, return immediately.
+	if len(data) == 0 {
+		return
+	}
+
+	// Determine target nodes based on HyDFS filename hash.
+	fileHash := HashToMbits(hyDFSfilename)
+	LogInfo(true, "HyDFS WAL: File hash for %s: %s", hyDFSfilename, fileHash.String())
+
+	targetMembers := s.findTargetNodes(fileHash, Config.ReplicationFactor)
+	if len(targetMembers) == 0 {
+		ConsolePrintf("HyDFS WAL: No suitable nodes found for file %s\n", hyDFSfilename)
+		return
+	}
+
+	// LS-style existence check via GetFileMetadata on target nodes.
+	exists := false
+	for _, member := range targetMembers {
+		resp, err := GetFileMetadata(member.Address, s, hyDFSfilename)
+		if err != nil {
+			LogError(true, "HyDFS WAL: Error getting file metadata from %s: %v\n", member.Address, err)
+			continue
+		}
+		if resp == nil || !resp.Success || resp.Metadata == nil || resp.Metadata.Files == nil {
+			LogError(true, "HyDFS WAL: Failed to get file metadata from %s: %v\n", member.Address, resp)
+			continue
+		}
+		if _, ok := resp.Metadata.Files[hyDFSfilename]; ok {
+			exists = true
+			break
+		}
+	}
+
+	if !exists {
+		// CREATE path: build FileMetadata and send full data as initial file contents.
+		fileContentHash := fmt.Sprintf("%x", sha256.Sum256(data))
+		creationTime := fmt.Sprintf("%d", time.Now().Unix())
+
+		fileMetadata := FileMetadata{
+			FileName:        hyDFSfilename,
+			FileContentHash: fileContentHash,
+			FileNameHash:    fileHash,
+			CreationTime:    creationTime,
+			Appends:         []AppendInfo{},
+		}
+
+		LogInfo(true, "HyDFS WAL: Creating new file %s with metadata %+v", hyDFSfilename, fileMetadata)
+
+		successChan := make(chan bool, len(targetMembers))
+		doneChan := make(chan struct{})
+
+		for _, targetMember := range targetMembers {
+			go func(addr string) {
+				ConsolePrintf("HyDFS WAL: Sending initial WAL file to %s | %s...\n",
+					AddressToVMName[addr], convertToGRPCAddress(addr))
+				if err := s.SendFileToNode(addr, data, fileMetadata); err != nil {
+					ConsolePrintf("HyDFS WAL: Error sending file to %s: %v\n", convertToGRPCAddress(addr), err)
+					successChan <- false
+				} else {
+					successChan <- true
+				}
+			}(targetMember.Address)
+		}
+
+		go func() {
+			successCount := 0
+			for i := 0; i < len(targetMembers); i++ {
+				if <-successChan {
+					successCount++
+				}
+			}
+			if successCount == 0 {
+				ConsolePrintf("HyDFS WAL: CREATE FAILED: all replicas failed for file %s\n", hyDFSfilename)
+			} else {
+				ConsolePrintf("HyDFS WAL: File creation completed: %s (received %d/%d responses)\n",
+					hyDFSfilename, successCount, len(targetMembers))
+			}
+			close(doneChan)
+		}()
+
+		<-doneChan
+		return
+	}
+
+	// APPEND path: reuse append metadata logic, but operate on the in-memory buffer.
+	appendContentHash := fmt.Sprintf("%x", sha256.Sum256(data))
+	clientTimestamp := fmt.Sprintf("%d", time.Now().Unix())
+
+	appendInfo := AppendInfo{
+		FileName:        hyDFSfilename,
+		AppendHash:      appendContentHash,
+		AppendID:        fmt.Sprintf("%s_%s_%s", hyDFSfilename, clientTimestamp, AddressToVMName[s.Addr]),
+		ClientTimestamp: clientTimestamp,
+		ClientID:        s.ID(),
+		Size:            int64(len(data)),
+	}
+
+	LogInfo(true, "HyDFS WAL: Created append metadata: %+v", appendInfo)
+
+	successChan := make(chan bool, len(targetMembers))
+	doneChan := make(chan struct{})
+	for _, targetMember := range targetMembers {
+		go func(addr string) {
+			ConsolePrintf("HyDFS WAL: Sending append to %s | %s...\n",
+				AddressToVMName[addr], convertToGRPCAddress(addr))
+			if err := s.SendAppendToNode(addr, data, appendInfo); err != nil {
+				ConsolePrintf("HyDFS WAL: Error sending append to %s: %v\n", convertToGRPCAddress(addr), err)
+				successChan <- false
+			} else {
+				successChan <- true
+			}
+		}(targetMember.Address)
+	}
+
+	go func() {
+		successCount := 0
+		for i := 0; i < len(targetMembers); i++ {
+			if <-successChan {
+				successCount++
+			}
+		}
+		if successCount == 0 {
+			ConsolePrintf("HyDFS WAL: APPEND FAILED: all replicas failed for file %s\n", hyDFSfilename)
+		} else {
+			ConsolePrintf("HyDFS WAL: Append completed for file %s (received %d/%d responses)\n",
+				hyDFSfilename, successCount, len(targetMembers))
+		}
+		close(doneChan)
+	}()
+
+	<-doneChan
+}
