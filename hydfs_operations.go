@@ -591,9 +591,11 @@ func (s *Server) AppendOrCreateFromBuffer(hyDFSfilename string, data []byte) {
 	for _, member := range targetMembers {
 		resp, err := GetFileMetadata(member.Address, s, hyDFSfilename)
 		if err != nil {
+			LogError(true, "HyDFS WAL: Error getting file metadata from %s: %v\n", member.Address, err)
 			continue
 		}
 		if resp == nil || !resp.Success || resp.Metadata == nil || resp.Metadata.Files == nil {
+			LogError(true, "HyDFS WAL: Failed to get file metadata from %s: %v\n", member.Address, resp)
 			continue
 		}
 		if _, ok := resp.Metadata.Files[hyDFSfilename]; ok {

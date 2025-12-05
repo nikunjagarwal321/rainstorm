@@ -145,7 +145,7 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 	s.NodeManager.incrementTaskMetrics(tuple.TaskID, false, false, true)
 
 	// Exactly-once semantics: Store in received_tuples (if not source)
-	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+	if taskInfo.ExactlyOnceMgr != nil {
 		// Check for duplicate
 		if !taskInfo.ExactlyOnceMgr.AddReceivedTuple(&tuple) {
 			// Duplicate tuple - still send ACK but don't process
@@ -158,12 +158,6 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 			}, nil
 		}
 	}
-
-	// // Send ACK to sender (if exactly-once is enabled)
-	// if task.ExactlyOnce && tuple.SenderID != "" {
-	// 	// Send ACK even if sender is "leader" (leader also maintains sent tuples)
-	// 	s.sendACKForTuple(tuple.ID, tuple.SenderID, task)
-	// }
 
 	// Write tuple to the task's stdin pipe
 	if taskInfo.Stdin == nil {
@@ -235,7 +229,7 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 	s.NodeManager.mu.RLock()
 	var senderTaskInfo *TaskInfo
 	for _, ti := range s.NodeManager.TaskInfos {
-		if ti.Task != nil && ti.Task.ExactlyOnce && ti.ExactlyOnceMgr != nil {
+		if ti.Task != nil && ti.ExactlyOnceMgr != nil {
 			if _, exists := ti.ExactlyOnceMgr.GetSentTuple(tupleID); exists {
 				senderTaskInfo = ti
 				break

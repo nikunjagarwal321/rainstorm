@@ -274,3 +274,17 @@ func CallReportMetrics(address string, report *NodeMetricsReport, server *Server
 	err := makeRPCCall(address, "ReportMetrics", req, &resp, server)
 	return &resp, err
 }
+
+// CallMergeWal makes an RPC call to merge the WAL of a killed task into the
+// WAL of a surviving task on a specific node. This is used by the leader
+// during autoscale scale-down.
+func CallMergeWal(address string, oldTaskID string, keepTaskID string, server *Server) (*MergeWalResponse, error) {
+	req := &MergeWalRequest{
+		OldTaskID:  oldTaskID,
+		KeepTaskID: keepTaskID,
+	}
+	var resp MergeWalResponse
+	LogInfo(true, "Making MergeWal call to %s: oldTaskID=%s, keepTaskID=%s", address, oldTaskID, keepTaskID)
+	err := makeRPCCall(address, "MergeWal", req, &resp, server)
+	return &resp, err
+}

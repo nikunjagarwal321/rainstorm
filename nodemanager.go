@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const metricsCollectionInterval = 1 * time.Second
+const metricsCollectionInterval = 2 * time.Second
 
 // TaskMetrics represents metrics for a task
 type TaskMetrics struct {
@@ -200,9 +200,9 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 	// Determine if this is final stage
 	isFinalStage := nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages
 
-	// Initialize ExactlyOnceManager only if exactly-once is enabled.
+	// Initialize ExactlyOnceManager only if exactly-once or autoscale is enabled.
 	var exactlyOnceMgr *ExactlyOnceManager = nil
-	if task.ExactlyOnce { // TODO: why do we have it only for exactly once? it should be valid for atleast once as well
+	if task.ExactlyOnce || task.AutoscaleMode {
 		// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
 		// upstream from its background flush loop once WAL is durable.
 		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, nm, task)
@@ -602,7 +602,7 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 
 		// Set expected output count based on array length
 		outputCount := len(outputTuples)
-		if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+		if taskInfo.ExactlyOnceMgr != nil {
 			taskInfo.ExactlyOnceMgr.SetExpectedOutputCount(originalID, outputCount)
 		}
 
@@ -616,7 +616,7 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			nm.forwardTupleToDownstream(task, taskInfo, tuple, originalID)
 
 			// Increment output count for the original tuple
-			if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+			if taskInfo.ExactlyOnceMgr != nil {
 				taskInfo.ExactlyOnceMgr.IncrementOutputCount(originalID)
 			}
 		}
@@ -677,7 +677,7 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 	// Note: We don't mark as processed here - that happens when all outputs are sent
 	// (handled by IncrementOutputCount in readTaskOutput)
 	var exactlyOnceMgr *ExactlyOnceManager
-	if task.ExactlyOnce && taskInfo.ExactlyOnceMgr != nil {
+	if taskInfo.ExactlyOnceMgr != nil {
 		exactlyOnceMgr = taskInfo.ExactlyOnceMgr
 	}
 	_, err := SendTuple(selectedAddr, &forwardTuple, exactlyOnceMgr, originalID)
@@ -692,6 +692,64 @@ func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, 
 
 	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
 		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)
+}
+
+// MergeWalForTask merges the WAL of a killed task into the WAL of a surviving
+// task on this node. It does this purely via existing HyDFS operations:
+//  1. GET the old task's WAL file from HyDFS to this node
+//  2. Use the existing HyDFS append path (handleAppend) to append that local
+//     file as a single append into the surviving task's WAL file in HyDFS.
+func (nm *NodeManager) MergeWalForTask(oldTaskID, keepTaskID string) error {
+	if nm.server == nil {
+		return fmt.Errorf("server is nil")
+	}
+
+	if oldTaskID == "" || keepTaskID == "" {
+		return fmt.Errorf("oldTaskID or keepTaskID is empty")
+	}
+
+	oldWalHyDFS := "wal-" + oldTaskID + ".log"
+	keepWalHyDFS := "wal-" + keepTaskID + ".log"
+
+	LogInfo(true, "NodeManager: Merging WAL %s into %s", oldWalHyDFS, keepWalHyDFS)
+
+	// Step 1: GET old WAL from HyDFS to this node using existing HyDFS get path.
+	// This will download wal-oldTaskID.log into the node's LocalDirectory.
+	nm.server.handleGet(oldWalHyDFS, oldWalHyDFS)
+
+	// Step 2: Use existing HyDFS append API to append srcPath into keepWalHyDFS.
+	localDir := nm.server.LocalDirectory
+	if localDir == "" {
+		localDir = "."
+	}
+
+	srcPath := filepath.Join(localDir, oldWalHyDFS)
+
+	// If the source file doesn't exist (e.g., WAL was never created), just log and return.
+	if _, err := os.Stat(srcPath); err != nil {
+		if os.IsNotExist(err) {
+			LogInfo(true, "NodeManager: No WAL file %s found to merge (nothing to do)", srcPath)
+			return nil
+		}
+		return fmt.Errorf("failed to stat WAL file %s: %w", srcPath, err)
+	}
+
+	// Merge the old WAL's REC/SENT/ACK records into the surviving task's
+	// ExactlyOnceManager in-memory state, if available.
+	nm.mu.RLock()
+	keepTaskInfo, exists := nm.TaskInfos[keepTaskID]
+	nm.mu.RUnlock()
+	if exists && keepTaskInfo != nil && keepTaskInfo.ExactlyOnceMgr != nil {
+		LogInfo(true, "NodeManager: Merging in-memory exactly-once state for keep task %s from WAL %s", keepTaskID, srcPath)
+		keepTaskInfo.ExactlyOnceMgr.mergeStateFromLocalWal(srcPath)
+	} else {
+		LogInfo(true, "NodeManager: No ExactlyOnceMgr for keep task %s; skipping in-memory state merge", keepTaskID)
+	}
+
+	LogInfo(true, "NodeManager: Appending merged WAL file %s into HyDFS file %s", srcPath, keepWalHyDFS)
+	nm.server.handleAppend(srcPath, keepWalHyDFS)
+
+	return nil
 }
 
 // recordEOFReceived records that an EOF was received from an upstream task
@@ -811,22 +869,55 @@ func (nm *NodeManager) selectDownstreamTask(task *Task, key string) (string, str
 	return selectedTaskID, selectedAddr
 }
 
-// selectTaskByKey selects a task from a list of tasks based on key hashing
-// This is a shared function used by both leader and nodemanager for routing
+// selectTaskByKey selects a task from a list of tasks based on key hashing.
+// When autoscale is enabled and a leader is present, this function will use
+// the leader's current topology and task statuses to determine the current
+// set of running stage-1 tasks, so that routing reflects dynamic autoscaling.
+// Otherwise, it falls back to the provided tasks slice.
 func selectTaskByKey(key string, tasks []*Task) *Task {
-	if len(tasks) == 0 {
+	candidates := tasks
+
+	// If we have a leader with autoscale enabled, prefer the current set of
+	// running stage-1 tasks from the leader's topology.
+	if globalServer != nil && globalServer.Leader != nil {
+		l := globalServer.Leader
+		l.mu.RLock()
+		job := l.JobSpec
+		topology := l.Topology
+		taskStatuses := l.TaskStatuses
+		l.mu.RUnlock()
+
+		if job != nil && job.Autoscale && topology != nil {
+			dynamic := make([]*Task, 0)
+			for _, t := range topology.Tasks {
+				if t.Stage != 1 {
+					continue
+				}
+				// Prefer tasks that are reported as running when status is known.
+				if status, ok := taskStatuses[t.TaskID]; ok && status != TaskRunning {
+					continue
+				}
+				dynamic = append(dynamic, t)
+			}
+			if len(dynamic) > 0 {
+				candidates = dynamic
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
 		return nil
 	}
 
 	// Sort tasks by TaskID for deterministic routing
-	sort.Slice(tasks, func(i, j int) bool {
-		return tasks[i].TaskID < tasks[j].TaskID
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].TaskID < candidates[j].TaskID
 	})
 
 	// Hash the key and select task using modulo
 	hash := hashKey(key)
-	selectedIndex := int(hash) % len(tasks)
-	return tasks[selectedIndex]
+	selectedIndex := int(hash) % len(candidates)
+	return candidates[selectedIndex]
 }
 
 // hashKey hashes a key string to a uint32 value for routing

@@ -220,9 +220,24 @@ func (l *Leader) scaleDownStage(stage int) error {
 		return nil
 	}
 
-	// Pick a task to remove (simple heuristic: remove the last one in the slice).
+	// Pick a task to remove (simple heuristic: remove the last one in the slice),
+	// and also pick a surviving task in the same stage to own the merged WAL.
 	taskToRemove := stageTasks[len(stageTasks)-1]
 	taskID := taskToRemove.TaskID
+
+	// Choose a "keep" task in the same stage (any task != taskToRemove).
+	keepTaskID := ""
+	for _, t := range stageTasks {
+		if t.TaskID != taskID {
+			keepTaskID = t.TaskID
+			break
+		}
+	}
+	if keepTaskID == "" {
+		// Should not happen because len(stageTasks) > 1, but guard anyway.
+		l.mu.Unlock()
+		return fmt.Errorf("no suitable survivor task found in stage %d to merge WAL for %s", stage, taskID)
+	}
 
 	nodeAddr, ok := l.Assignments[taskID]
 	if !ok {
@@ -230,7 +245,7 @@ func (l *Leader) scaleDownStage(stage int) error {
 		return fmt.Errorf("no assignment found for task %s", taskID)
 	}
 
-	LogInfo(true, "Leader: Autoscale removing task %s from stage %d on node %s", taskID, stage, nodeAddr)
+	LogInfo(true, "Leader: Autoscale removing task %s from stage %d on node %s (keep task %s)", taskID, stage, nodeAddr, keepTaskID)
 
 	// Remove references from previous and next stages.
 	for _, t := range l.Topology.Tasks {
@@ -253,6 +268,20 @@ func (l *Leader) scaleDownStage(stage int) error {
 	// Stop the task process on the target node.
 	if err := l.KillTaskOnNode(taskID, nodeAddr); err != nil {
 		return fmt.Errorf("failed to kill task %s on node %s: %w", taskID, nodeAddr, err)
+	}
+
+	// Trigger WAL merge on the node hosting the surviving task. We look up the
+	// node address for keepTaskID from assignments after releasing the lock.
+	l.mu.RLock()
+	keepNodeAddr, ok := l.Assignments[keepTaskID]
+	l.mu.RUnlock()
+	if ok && keepNodeAddr != "" {
+		if _, err := CallMergeWal(keepNodeAddr, taskID, keepTaskID, l.server); err != nil {
+			LogError(true, "Leader: MergeWal RPC failed for oldTask=%s keepTask=%s on node %s: %v",
+				taskID, keepTaskID, keepNodeAddr, err)
+		}
+	} else {
+		LogError(true, "Leader: Could not find assignment for keepTaskID=%s to trigger WAL merge", keepTaskID)
 	}
 
 	// Propagate updated topology to all nodes.

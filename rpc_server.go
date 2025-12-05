@@ -149,6 +149,32 @@ func (ds *DistributedSystemService) UpdateAppendOrder(req *UpdateAppendOrderRequ
 	return nil
 }
 
+// MergeWal handles RPC call to merge the WAL of a killed task into the WAL
+// of a surviving task on this node. It delegates to the NodeManager.
+func (ds *DistributedSystemService) MergeWal(req *MergeWalRequest, resp *MergeWalResponse) error {
+	if ds.server == nil || ds.server.NodeManager == nil {
+		resp.Success = false
+		resp.Message = "server or NodeManager is nil"
+		return nil
+	}
+
+	if req.OldTaskID == "" || req.KeepTaskID == "" {
+		resp.Success = false
+		resp.Message = "old_task_id or keep_task_id is empty"
+		return nil
+	}
+
+	if err := ds.server.NodeManager.MergeWalForTask(req.OldTaskID, req.KeepTaskID); err != nil {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("MergeWalForTask failed: %v", err)
+		return nil
+	}
+
+	resp.Success = true
+	resp.Message = fmt.Sprintf("Merged WAL from %s into %s", req.OldTaskID, req.KeepTaskID)
+	return nil
+}
+
 // Merge handles RPC call to execute merge on the primary node
 func (ds *DistributedSystemService) Merge(req *MergeRequest, resp *MergeResponse) error {
 	LogInfo(true, "Received Merge request for file: %s", req.HyDFSFileName)
@@ -470,6 +496,16 @@ func (s *Server) handleRPCRequest(conn *net.UDPConn, clientAddr *net.UDPAddr, da
 		}
 		var resp ListTasksResponse
 		rpcErr = service.ListTasks(&req, &resp)
+		result = resp
+
+	case "MergeWal":
+		var req MergeWalRequest
+		if err := s.convertParams(rpcMsg.Params, &req); err != nil {
+			s.sendRPCError(conn, clientAddr, rpcMsg.ID, fmt.Sprintf("invalid params: %v", err))
+			return
+		}
+		var resp MergeWalResponse
+		rpcErr = service.MergeWal(&req, &resp)
 		result = resp
 
 	default:

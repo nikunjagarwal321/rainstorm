@@ -385,13 +385,12 @@ func (l *Leader) UpdateMetrics(report *NodeMetricsReport) {
 
 // startTaskHealthMonitor periodically checks task statuses and attempts to
 // reinitialize failed or stopped tasks when exactly-once is enabled.
-// TODO: why do we need exactly once check? Even if it is not exactly once, i think we should reinitialize since we want to have atleast
 func (l *Leader) startTaskHealthMonitor() {
 	ticker := time.NewTicker(1 * time.Second) // TODO : move this to config
 	for range ticker.C {
 		l.mu.RLock()
 		job := l.JobSpec
-		if job == nil || !job.ExactlyOnce || l.Topology == nil {
+		if job == nil || l.Topology == nil {
 			l.mu.RUnlock()
 			continue
 		}
@@ -411,10 +410,6 @@ func (l *Leader) startTaskHealthMonitor() {
 
 			task, ok := l.Topology.Tasks[taskID]
 			if !ok || task == nil {
-				continue
-			}
-			// Only restart tasks that are configured with exactly-once.
-			if !task.ExactlyOnce {
 				continue
 			}
 
@@ -533,7 +528,7 @@ func (l *Leader) StartStreaming() error {
 	// Initialize ExactlyOnceManager if exactly-once is enabled
 
 	l.mu.Lock()
-	if l.ExactlyOnceMgr == nil {
+	if l.ExactlyOnceMgr == nil && (job.ExactlyOnce || job.Autoscale) {
 		// Leader is a source (isSource=true) and not final stage (isFinalStage=false).
 		// No WAL file name is needed for the leader since it's just tracking sent tuples.
 		l.ExactlyOnceMgr = NewExactlyOnceManager(true, false, nil, nil)

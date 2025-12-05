@@ -375,6 +375,68 @@ func (eom *ExactlyOnceManager) restoreFromLogs() {
 	}
 }
 
+// mergeStateFromLocalWal merges REC/SENT/ACK records from a local WAL file
+// into this ExactlyOnceManager's in-memory maps. It does not change the
+// walFileName or perform any HyDFS operations; callers are responsible for
+// having already fetched the WAL locally.
+func (eom *ExactlyOnceManager) mergeStateFromLocalWal(localPath string) {
+	if eom == nil || localPath == "" {
+		return
+	}
+
+	f, err := os.Open(localPath)
+	if err != nil {
+		LogError(true, "ExactlyOnce: Failed to open WAL for merge (%s): %v", localPath, err)
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+
+		var rec struct {
+			Type    string          `json:"type"`
+			TupleID string          `json:"tuple_id"`
+			Payload json.RawMessage `json:"payload,omitempty"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			LogError(true, "ExactlyOnce: Failed to unmarshal WAL merge record: %v", err)
+			continue
+		}
+
+		eom.mu.Lock()
+		switch rec.Type {
+		case "REC":
+			var rt ReceivedTuple
+			if err := json.Unmarshal(rec.Payload, &rt); err != nil {
+				eom.mu.Unlock()
+				LogError(true, "ExactlyOnce: Failed to unmarshal REC payload during merge for tuple %s: %v", rec.TupleID, err)
+				continue
+			}
+			eom.receivedTuples[rec.TupleID] = &rt
+		case "SENT":
+			var st SentTuple
+			if err := json.Unmarshal(rec.Payload, &st); err != nil {
+				eom.mu.Unlock()
+				LogError(true, "ExactlyOnce: Failed to unmarshal SENT payload during merge for tuple %s: %v", rec.TupleID, err)
+				continue
+			}
+			eom.sentTuples[rec.TupleID] = &st
+		case "ACK":
+			delete(eom.sentTuples, rec.TupleID)
+		}
+		eom.mu.Unlock()
+	}
+
+	if err := scanner.Err(); err != nil {
+		LogError(true, "ExactlyOnce: Error scanning WAL during merge (%s): %v", localPath, err)
+	}
+}
+
 // logRecord writes a single JSON log line with the given type, tuple ID, and optional payload.
 // The payload should be a serializable struct (e.g., *ReceivedTuple or *SentTuple) or nil.
 func (eom *ExactlyOnceManager) logRecord(recType string, tupleID string, payload interface{}) {
@@ -491,13 +553,44 @@ func (eom *ExactlyOnceManager) startRetryLoop() {
 				if st == nil || st.Tuple == nil || st.Destination == "" {
 					return nil
 				}
-				// Pass nil for exactlyOnceMgr since tuple is already tracked in sentTuples
-				if _, err := SendTuple(st.Destination, st.Tuple, eom, st.OriginalID); err != nil {
+
+				// Default destination is the original one captured when the tuple was first sent.
+				destAddr := st.Destination
+
+				// When autoscale is enabled, redirect retries using the *current* topology.
+				// For source (leader) tasks, use the leader's current view of stage-1 tasks.
+				if globalServer != nil && globalServer.Leader != nil {
+					l := globalServer.Leader
+					l.mu.RLock()
+					job := l.JobSpec
+					l.mu.RUnlock()
+
+					if job != nil && job.Autoscale {
+						// Source (leader) case: no nm/task, so pick a current stage-1 task via selectTaskByKey.
+						if eom.isSource {
+							if sel := selectTaskByKey(st.Tuple.Key, nil); sel != nil {
+								st.Tuple.TaskID = sel.TaskID
+								destAddr = sel.Address
+							}
+						} else if eom.nm != nil && eom.task != nil && eom.nm.currentJobSpec != nil {
+							// Non-source tasks: use NodeManager's downstream selection based on OutputTargets.
+							selectedTaskID, selectedAddr := eom.nm.selectDownstreamTask(eom.task, st.Tuple.Key)
+							if selectedTaskID != "" && selectedAddr != "" {
+								st.Tuple.TaskID = selectedTaskID
+								destAddr = selectedAddr
+							}
+						}
+					}
+				}
+
+				// Pass eom as exactlyOnceMgr so retries remain tracked in sentTuples (SENT entries
+				// may be duplicated in the WAL, but the latest record wins on restore).
+				if _, err := SendTuple(destAddr, st.Tuple, eom, st.OriginalID); err != nil {
 					LogError(true, "ExactlyOnce: Failed to retry send for tuple ID=%s to %s: %v",
-						st.Tuple.ID, st.Destination, err)
+						st.Tuple.ID, destAddr, err)
 					return err
 				}
-				LogInfo(true, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, st.Destination)
+				LogInfo(true, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, destAddr)
 				return nil
 			})
 		}
