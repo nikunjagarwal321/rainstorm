@@ -237,21 +237,6 @@ func (l *Leader) CreateTopology(job *JobSpec) (*Topology, error) {
 	return topology, nil
 }
 
-// HandleTaskFailure handles task failure and triggers recovery
-func (l *Leader) HandleTaskFailure(taskID string) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	LogInfo(true, "Leader: Handling failure of task %s", taskID)
-
-	// TODO: Mark task as failed
-	// TODO: Reassign
-	// TODO: Update topology
-	// TODO: Notify NodeManagers
-
-	return nil
-}
-
 // InitializeTasks sends the full topology and assignments to all nodes to initialize tasks
 // Returns error if any node fails to initialize tasks
 // Assumes assignments have already been computed and stored in l.Assignments
@@ -667,6 +652,7 @@ func (l *Leader) readFileAndEmitTuples(filePath string, fileName string, delay t
 
 		// Set target task ID
 		tuple.TaskID = selectedTask.TaskID
+		l.ExactlyOnceMgr.AddSentTuple(tuple, tuple.ID, selectedTask.Address)
 
 		// Send tuple to selected stage 1 task (tracking happens inside SendTuple if manager is provided)
 		_, err := SendTuple(selectedTask.Address, tuple, l.ExactlyOnceMgr, tuple.ID)
@@ -831,4 +817,23 @@ func (l *Leader) PrintStageInputRates() {
 
 	ConsolePrintln("╚════════════════════════════════════════════════════════════════════════════╝")
 	ConsolePrintln()
+}
+
+// AddSentTuple adds a tuple to the sent tuples map
+// originalID is the ID of the received tuple that generated this output
+func (eom *ExactlyOnceManager) AddSentTuple(tuple *Tuple, originalID string, destination string) {
+
+	eom.mu.Lock()
+	defer eom.mu.Unlock()
+
+	st := &SentTuple{
+		Tuple:       tuple,
+		SentAt:      time.Now(),
+		OriginalID:  originalID,
+		Destination: destination,
+	}
+	eom.sentTuples[tuple.ID] = st
+
+	LogInfo(true, "ExactlyOnce: Added sent tuple ID=%s (original: %s, destination: %s, total sent: %d)",
+		tuple.ID, originalID, destination, len(eom.sentTuples))
 }

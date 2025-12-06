@@ -6,7 +6,7 @@ import (
 )
 
 // retry interval for resending unacked tuples
-const exactlyOnceRetryInterval = 2 * time.Second
+const exactlyOnceRetryInterval = 3 * time.Second
 
 // ReceivedTuple tracks minimal metadata for a received tuple (no full payload),
 // identified only by its ID and sender.s
@@ -78,43 +78,23 @@ func NewExactlyOnceManager(isSource bool, isFinalStage bool, nm *NodeManager, ta
 		eom.startRetryLoop()
 	}
 
+	// Start a background WAL flush loop to periodically flush buffer to HyDFS and process records.
+	// This only runs for non-source tasks (source tasks don't have WALs).
+	if !eom.isSource {
+		eom.startWalFlushLoop()
+	}
+
 	return eom
 }
 
 func (eom *ExactlyOnceManager) IsDuplicate(tuple *Tuple) bool {
+	eom.mu.RLock()
+	defer eom.mu.RUnlock()
 	if _, exists := eom.receivedTuples[tuple.ID]; exists {
 		LogInfo(true, "ExactlyOnce: Duplicate tuple received: ID=%s", tuple.ID)
 		return true
 	}
 	return false
-}
-
-// AddSentTuple adds a tuple to the sent tuples map
-// originalID is the ID of the received tuple that generated this output
-func (eom *ExactlyOnceManager) AddSentTuple(tuple *Tuple, originalID string, destination string) {
-	if eom.isFinalStage {
-		// Final stage tasks don't track sent tuples (they write to file)
-		return
-	}
-
-	eom.mu.Lock()
-	defer eom.mu.Unlock()
-
-	st := &SentTuple{
-		Tuple:       tuple,
-		SentAt:      time.Now(),
-		OriginalID:  originalID,
-		Destination: destination,
-	}
-
-	// TODO : remove from here. check
-	eom.sentTuples[tuple.ID] = st
-
-	// Write a SENT record to the logFile
-	eom.logRecord("SENT", tuple.ID, st)
-
-	LogInfo(true, "ExactlyOnce: Added sent tuple ID=%s (original: %s, destination: %s, total sent: %d)",
-		tuple.ID, originalID, destination, len(eom.sentTuples))
 }
 
 // RemoveSentTuple removes a tuple from the sent tuples map (after receiving ACK)
@@ -156,14 +136,6 @@ func (eom *ExactlyOnceManager) GetSentTuple(tupleID string) (*SentTuple, bool) {
 
 	tuple, exists := eom.sentTuples[tupleID]
 	return tuple, exists
-}
-
-// startAckFlushLoop starts a background goroutine that, once per second,
-// sends ACKs for all fully-processed tuples via ackCallback.
-func (eom *ExactlyOnceManager) sendAckForTuples() {
-
-	// For all the tuples in the function parameter
-	go eom.nm.server.sendACKForTuple(rt.TupleID, rt.SenderID, eom.task)
 }
 
 // RetryPendingSends iterates over sentTuples and retries any tuple whose last
@@ -225,6 +197,21 @@ func (eom *ExactlyOnceManager) startRetryLoop() {
 				LogInfo(true, "ExactlyOnce: Retried %s to %s", st.Tuple.ID, addr)
 				return nil
 			})
+		}
+	}()
+}
+
+// startWalFlushLoop starts a background goroutine that periodically flushes the WAL buffer
+// to HyDFS and processes the records by calling HandleBuffer.
+func (eom *ExactlyOnceManager) startWalFlushLoop() {
+	go func() {
+		ticker := time.NewTicker(WalFlushInterval)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			if eom != nil {
+				eom.HandleBuffer()
+			}
 		}
 	}()
 }

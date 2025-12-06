@@ -203,14 +203,32 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 
 	LogInfo(true, "Rainstorm: Received ACK for tuple ID=%s from task %s", tupleID, taskID)
 
-	// Check if NodeManager is available
-	if s.NodeManager == nil {
-		return nil, fmt.Errorf("NodeManager is not available")
+	// If this node is the leader, directly delete from sent tuples
+	if s.Leader != nil && s.Leader.ExactlyOnceMgr != nil {
+		s.Leader.mu.RLock()
+		if _, exists := s.Leader.ExactlyOnceMgr.GetSentTuple(tupleID); exists {
+			s.Leader.mu.RUnlock()
+			// Leader sent this tuple, delete it directly
+			s.Leader.ExactlyOnceMgr.RemoveACKedTuple(tupleID)
+			LogInfo(true, "Rainstorm: Removed tuple ID=%s from leader's sent_tuples after ACK", tupleID)
+			return map[string]interface{}{
+				"success": true,
+				"message": "ACK processed (from leader)",
+			}, nil
+		}
+		s.Leader.mu.RUnlock()
 	}
 
-	// Find the task that sent this tuple (search through all tasks)
-	// The ACK's taskID is the downstream task that received it, but we need to find
-	// which task on this node sent the tuple
+	// Otherwise, find the task using NodeManager.TaskInfos and PushAckToBuffer
+	if s.NodeManager == nil {
+		LogError(true, "Rainstorm: NodeManager is not available")
+		return map[string]interface{}{
+			"success": false,
+			"message": "NodeManager not available",
+		}, nil
+	}
+
+	// Find the task that sent this tuple
 	s.NodeManager.mu.RLock()
 	var senderTaskInfo *TaskInfo
 	for _, ti := range s.NodeManager.TaskInfos {
@@ -223,24 +241,6 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 	}
 	s.NodeManager.mu.RUnlock()
 
-	// If not found in NodeManager tasks, check if leader sent this tuple
-	if senderTaskInfo == nil && s.Leader != nil {
-		s.Leader.mu.RLock()
-		if s.Leader.ExactlyOnceMgr != nil {
-			if _, exists := s.Leader.ExactlyOnceMgr.GetSentTuple(tupleID); exists {
-				// Leader sent this tuple, remove it from leader's sent tuples
-				s.Leader.ExactlyOnceMgr.PushAckToBuffer(tupleID)
-				s.Leader.mu.RUnlock()
-				LogInfo(true, "Rainstorm: Removed tuple ID=%s from leader's sent_tuples after ACK", tupleID)
-				return map[string]interface{}{
-					"success": true,
-					"message": "ACK processed (from leader)",
-				}, nil
-			}
-		}
-		s.Leader.mu.RUnlock()
-	}
-
 	if senderTaskInfo == nil {
 		LogError(true, "Rainstorm: Could not find sender task for tuple ID=%s in sent_tuples", tupleID)
 		return map[string]interface{}{
@@ -249,7 +249,7 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 		}, nil
 	}
 
-	// Remove from sent_tuples if exactly-once is enabled
+	// Push ACK to buffer for the task
 	senderTaskInfo.ExactlyOnceMgr.PushAckToBuffer(tupleID)
 
 	return map[string]interface{}{

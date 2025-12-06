@@ -441,7 +441,7 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			continue
 		}
 
-		outputTupleRaw, _ := outputData["OutputTuple"]
+		outputTupleRaw := outputData["OutputTuple"]
 		outputTupleJSON, err := json.Marshal(outputTupleRaw)
 		if err != nil {
 			LogError(true, "NodeManager: Task %s: Failed to marshal OutputTuple on line %d: %v", task.TaskID, lineNum, err)

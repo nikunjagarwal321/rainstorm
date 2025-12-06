@@ -51,17 +51,7 @@ func SendRainstormMessage(address string, msgType string, payload interface{}) (
 }
 
 // SendTuple sends a tuple message to a Rainstorm server
-// If exactlyOnceMgr is provided, the tuple will be tracked in sentTuples before sending
-// If originalID is provided, it will be used as the original tuple ID; otherwise tuple.ID is used
 func SendTuple(address string, tuple *Tuple, exactlyOnceMgr *ExactlyOnceManager, originalID ...string) (interface{}, error) {
-	// If ExactlyOnceManager is provided, track the tuple before sending
-
-	origID := tuple.ID
-	if len(originalID) > 0 {
-		origID = originalID[0]
-	}
-	exactlyOnceMgr.AddSentTuple(tuple, origID, address)
-
 	return SendRainstormMessage(address, "TUPLE", tuple)
 }
 

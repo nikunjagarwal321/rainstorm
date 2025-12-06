@@ -11,17 +11,17 @@ import (
 )
 
 // applyWalRecord merges a single WAL record into in-memory exactly-once state.
-// It centralizes REC/SENT/ACK/PROCESSED handling for reuse across restore paths.
-func (eom *ExactlyOnceManager) applyWalRecord(recType string, tupleID string, payload json.RawMessage) {
+// It centralizes ACK/PROCESSED handling for reuse across restore paths.
+// isRestore indicates whether this is being called from restore context (e.g., restoreFromLogs).
+// When isRestore is true, ACKs are not sent for received tuples.
+func (eom *ExactlyOnceManager) applyWalRecord(recType string, tupleID string, payload json.RawMessage, isRestore bool) {
 	if eom == nil {
 		return
 	}
 
 	switch recType {
 	case "ACK":
-		eom.mu.Lock()
-		delete(eom.sentTuples, tupleID)
-		eom.mu.Unlock()
+		eom.RemoveACKedTuple(tupleID)
 	case "PROCESSED":
 		var processedTuple ProcessedTuple
 		if err := json.Unmarshal(payload, &processedTuple); err != nil {
@@ -29,15 +29,69 @@ func (eom *ExactlyOnceManager) applyWalRecord(recType string, tupleID string, pa
 			return
 		}
 		eom.mu.Lock()
+		var receivedTuple *ReceivedTuple
 		if processedTuple.ReceivedTuple != nil {
 			eom.receivedTuples[tupleID] = processedTuple.ReceivedTuple
+			receivedTuple = processedTuple.ReceivedTuple
 		}
-		// TODO: Call forwardTupleToDownstream
-
 		eom.mu.Unlock()
+
+		// Send ACK for the received tuple only if not restoring from logs
+		if receivedTuple != nil && !isRestore {
+			eom.sendAckForReceivedTuple(receivedTuple)
+		}
+
+		// Forward the tuple to downstream if it exists and we have necessary context
+		eom.forwardTupleToDownstreamFromWal(&processedTuple)
 	default:
 		LogInfo(true, "ExactlyOnce: Ignoring unknown WAL record type=%s id=%s", recType, tupleID)
 	}
+}
+
+// forwardTupleToDownstreamFromWal forwards a tuple from a PROCESSED WAL record to downstream.
+// It handles retrieving TaskInfo and calling the NodeManager's forwardTupleToDownstream method.
+func (eom *ExactlyOnceManager) forwardTupleToDownstreamFromWal(processedTuple *ProcessedTuple) {
+	if processedTuple.ToSendTuple == nil || processedTuple.ToSendTuple.Tuple == nil {
+		return
+	}
+
+	if eom.nm == nil || eom.task == nil {
+		LogError(true, "ExactlyOnce: Cannot forward tuple - NodeManager or Task is nil")
+		return
+	}
+
+	// Get TaskInfo from NodeManager
+	eom.nm.mu.RLock()
+	taskInfo, exists := eom.nm.TaskInfos[eom.task.TaskID]
+	eom.nm.mu.RUnlock()
+
+	if !exists || taskInfo == nil {
+		LogError(true, "ExactlyOnce: Cannot forward tuple %s - TaskInfo not found for task %s",
+			processedTuple.ToSendTuple.Tuple.ID, eom.task.TaskID)
+		return
+	}
+
+	eom.nm.forwardTupleToDownstream(
+		eom.task,
+		taskInfo,
+		processedTuple.ToSendTuple.Tuple,
+		processedTuple.ToSendTuple.OriginalID,
+	)
+}
+
+// sendAckForReceivedTuple sends an ACK for a received tuple during WAL replay.
+// It calls the Server's sendACKForTuple method if the necessary components are available.
+func (eom *ExactlyOnceManager) sendAckForReceivedTuple(receivedTuple *ReceivedTuple) {
+	if receivedTuple == nil {
+		return
+	}
+
+	if eom.nm == nil || eom.nm.server == nil || eom.task == nil {
+		LogError(true, "ExactlyOnce: Cannot send ACK - NodeManager, Server, or Task is nil")
+		return
+	}
+
+	eom.nm.server.sendACKForTuple(receivedTuple.TupleID, receivedTuple.SenderID, eom.task)
 }
 
 // logRecord writes a single JSON log line with the given type, tuple ID, and optional payload.
@@ -210,7 +264,7 @@ func (eom *ExactlyOnceManager) restoreFromLogs() {
 			continue
 		}
 
-		eom.applyWalRecord(rec.Type, rec.TupleID, rec.Payload)
+		eom.applyWalRecord(rec.Type, rec.TupleID, rec.Payload, true)
 	}
 	if err := scanner.Err(); err != nil {
 		LogError(true, "ExactlyOnce: Error scanning input.log: %v", err)
@@ -256,7 +310,7 @@ func (eom *ExactlyOnceManager) mergeStateFromLocalWal(localPath string) {
 			continue
 		}
 
-		eom.applyWalRecord(rec.Type, rec.TupleID, rec.Payload)
+		eom.applyWalRecord(rec.Type, rec.TupleID, rec.Payload, true)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -264,10 +318,54 @@ func (eom *ExactlyOnceManager) mergeStateFromLocalWal(localPath string) {
 	}
 }
 
-// todo : push from buffer to hydfs and then in maps
+// HandleBuffer processes all records in the writeBuffer by calling applyWalRecord for each line,
+// then clears the buffer. This is used to replay buffered WAL records.
+func (eom *ExactlyOnceManager) HandleBuffer() {
+	if eom == nil {
+		return
+	}
 
-func (eom *ExactlyOnceManager) HandleBuffer(tupleID string) {
+	eom.mu.Lock()
+	bufferCopy := make([]byte, len(eom.writeBuffer))
+	copy(bufferCopy, eom.writeBuffer)
+	eom.writeBuffer = eom.writeBuffer[:0] // Clear the buffer
+	walFileName := eom.walFileName
+	eom.mu.Unlock()
 
-	// Send file to hydfs
-	// Read entries from buffer --> Call mergeStateFromLocalWal
+	if len(bufferCopy) == 0 {
+		return
+	}
+
+	// Push buffer to HyDFS before processing
+	if eom.nm != nil && eom.nm.server != nil && walFileName != "" {
+		eom.nm.server.AppendOrCreateFromBuffer(walFileName, bufferCopy)
+		LogInfo(true, "ExactlyOnce: Pushed %d bytes to HyDFS WAL file %s", len(bufferCopy), walFileName)
+	}
+
+	// Process each line in the buffer
+	scanner := bufio.NewScanner(bytes.NewReader(bufferCopy))
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		// Skip empty lines
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+
+		var rec struct {
+			Type    string          `json:"type"`
+			TupleID string          `json:"tuple_id"`
+			Payload json.RawMessage `json:"payload,omitempty"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			LogError(true, "ExactlyOnce: Failed to unmarshal buffer record: %v", err)
+			continue
+		}
+
+		// Process the record (isRestore=false since this is processing current buffer, not restoring from logs)
+		eom.applyWalRecord(rec.Type, rec.TupleID, rec.Payload, false)
+	}
+
+	if err := scanner.Err(); err != nil {
+		LogError(true, "ExactlyOnce: Error scanning buffer: %v", err)
+	}
 }
