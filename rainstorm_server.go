@@ -120,11 +120,6 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 
 	LogInfo(true, "Rainstorm: Received tuple ID=%s, TaskID=%s, SenderID=%s", tuple.ID, tuple.TaskID, tuple.SenderID)
 
-	// Check if NodeManager is available
-	if s.NodeManager == nil {
-		return nil, fmt.Errorf("NodeManager is not available")
-	}
-
 	// Get task info for the target task (thread-safe)
 	taskInfo, exists := s.NodeManager.GetTaskInfo(tuple.TaskID)
 	if !exists {
@@ -142,26 +137,16 @@ func (s *Server) handleTupleMessage(payload json.RawMessage) (interface{}, error
 	}
 
 	// Update per-task received tuple metrics
-	s.NodeManager.incrementTaskMetrics(tuple.TaskID, false, false, true)
+	s.NodeManager.incrementTaskMetrics(tuple.TaskID, false, true)
 
-	// Exactly-once semantics: Store in received_tuples (if not source)
-	if taskInfo.ExactlyOnceMgr != nil {
-		// Check for duplicate
-		if !taskInfo.ExactlyOnceMgr.AddReceivedTuple(&tuple) {
-			// Duplicate tuple - still send ACK but don't process
-			LogInfo(true, "Rainstorm: Duplicate tuple ID=%s, sending ACK but skipping processing", tuple.ID)
-			// Send ACK for duplicate (idempotent)
-			s.sendACKForTuple(tuple.ID, tuple.SenderID, task)
-			return map[string]interface{}{
-				"success": true,
-				"message": "Duplicate tuple - ACK sent",
-			}, nil
-		}
-	}
-
-	// Write tuple to the task's stdin pipe
-	if taskInfo.Stdin == nil {
-		return nil, fmt.Errorf("stdin pipe not available for task %s", tuple.TaskID)
+	if taskInfo.ExactlyOnceMgr.IsDuplicate(&tuple) {
+		// Duplicate tuple - still send ACK but don't process
+		LogInfo(true, "Rainstorm: Duplicate tuple ID=%s, sending ACK but skipping processing", tuple.ID)
+		s.sendACKForTuple(tuple.ID, tuple.SenderID, task)
+		return map[string]interface{}{
+			"success": true,
+			"message": "Duplicate tuple - ACK sent",
+		}, nil
 	}
 
 	// Marshal tuple to JSON and write to stdin
@@ -244,7 +229,7 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 		if s.Leader.ExactlyOnceMgr != nil {
 			if _, exists := s.Leader.ExactlyOnceMgr.GetSentTuple(tupleID); exists {
 				// Leader sent this tuple, remove it from leader's sent tuples
-				s.Leader.ExactlyOnceMgr.RemoveSentTuple(tupleID)
+				s.Leader.ExactlyOnceMgr.PushAckToBuffer(tupleID)
 				s.Leader.mu.RUnlock()
 				LogInfo(true, "Rainstorm: Removed tuple ID=%s from leader's sent_tuples after ACK", tupleID)
 				return map[string]interface{}{
@@ -265,7 +250,7 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 	}
 
 	// Remove from sent_tuples if exactly-once is enabled
-	senderTaskInfo.ExactlyOnceMgr.RemoveSentTuple(tupleID)
+	senderTaskInfo.ExactlyOnceMgr.PushAckToBuffer(tupleID)
 
 	return map[string]interface{}{
 		"success": true,

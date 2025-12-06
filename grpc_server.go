@@ -83,7 +83,7 @@ func (h *HyDFSServer) FileTransfer(stream grpc.ClientStreamingServer[pb.FileChun
 		})
 	}
 
-	ConsolePrintf("FILE RECEIVED: %s (%d bytes)\n", filename, len(fileData))
+	LogInfo(true, "FILE RECEIVED: %s (%d bytes)\n", filename, len(fileData))
 
 	return stream.SendAndClose(&pb.UploadStatus{
 		Success: true,

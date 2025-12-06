@@ -92,16 +92,8 @@ func NewLeader(server *Server) *Leader {
 		server:       server,
 	}
 
-	// Start autoscale ticker: periodically evaluate scaling decisions based on
-	// the latest metrics rather than on every metrics report.
-	leader.AutoscaleTicker = time.NewTicker(1 * time.Second) // TODO: move this to config
-	go func() {
-		for range leader.AutoscaleTicker.C {
-			if err := leader.Autoscale(); err != nil {
-				LogError(true, "Leader: Autoscale check failed: %v", err)
-			}
-		}
-	}()
+	// start autoscale
+	go leader.StartAutoscaleChecker()
 
 	// Start background task health monitor to restart failed tasks when
 	// exactly-once execution is enabled.
@@ -158,6 +150,17 @@ func (l *Leader) SubmitJob(job *JobSpec) error {
 
 	LogInfo(true, "Leader: Job submission completed successfully")
 	return nil
+}
+
+// Start autoscale ticker: periodically evaluate scaling decisions based on
+// the latest metrics rather than on every metrics report.
+func (l *Leader) StartAutoscaleChecker() {
+	l.AutoscaleTicker = time.NewTicker(AutoscaleInterval)
+	for range l.AutoscaleTicker.C {
+		if err := l.Autoscale(); err != nil {
+			LogError(true, "Leader: Autoscale check failed: %v", err)
+		}
+	}
 }
 
 // CreateTopology creates a topology from job specification using server members
@@ -528,7 +531,7 @@ func (l *Leader) StartStreaming() error {
 	// Initialize ExactlyOnceManager if exactly-once is enabled
 
 	l.mu.Lock()
-	if l.ExactlyOnceMgr == nil && (job.ExactlyOnce || job.Autoscale) {
+	if l.ExactlyOnceMgr == nil {
 		// Leader is a source (isSource=true) and not final stage (isFinalStage=false).
 		// No WAL file name is needed for the leader since it's just tracking sent tuples.
 		l.ExactlyOnceMgr = NewExactlyOnceManager(true, false, nil, nil)

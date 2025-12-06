@@ -52,22 +52,21 @@ func main() {
 
 		// Check if the tuple's Value contains the pattern (case-sensitive)
 		// Also check Key in case the pattern is in the key
-		outputTuples := make([]Tuple, 0)
-
+		outputTuple := Tuple{}
 		if strings.Contains(tuple.Value, pattern) || strings.Contains(tuple.Key, pattern) {
 			// Set OriginalID to track which input tuple generated this output
 			if tuple.OriginalID == "" {
 				tuple.OriginalID = tuple.ID
 			}
-			// Add tuple to output array (filter passes through)
-			outputTuples = append(outputTuples, tuple)
+			outputTuple = tuple
 		}
 		// If pattern doesn't match, outputTuples remains empty (filtered out)
 
 		// Output structured format with OriginalTupleId and OutputTuples
 		output := map[string]interface{}{
-			"OriginalTupleId": tuple.ID,
-			"OutputTuples":    outputTuples,
+			"OriginalTupleId":       tuple.ID,
+			"OriginalTupleSenderId": tuple.SenderID,
+			"OutputTuple":           outputTuple,
 		}
 
 		outputJSON, err := json.Marshal(output)

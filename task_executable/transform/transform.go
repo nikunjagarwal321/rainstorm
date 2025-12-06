@@ -57,28 +57,21 @@ func main() {
 		}
 
 		// Create array of output tuples
-		outputTuples := make([]Tuple, 0, numFields)
+		trimmedValue := strings.Join(fields[:numFields], ",")
 
-		if numFields > 0 {
-			// Output each of the first 3 fields as a separate tuple
-			for i := 0; i < numFields; i++ {
-				// Create a new tuple for each field
-				outputTuple := Tuple{
-					ID:        fmt.Sprintf("%s-%d", tuple.ID, i), // Unique ID for each output tuple
-					Key:       tuple.Key,
-					Value:     strings.TrimSpace(fields[i]), // Each field becomes a separate tuple value
-					Timestamp: tuple.Timestamp,
-					SenderID:  tuple.SenderID,
-					TaskID:    tuple.TaskID,
-				}
-				outputTuples = append(outputTuples, outputTuple)
-			}
+		outputTuple := Tuple{
+			ID:        tuple.ID,
+			Key:       tuple.Key,
+			Value:     trimmedValue,
+			Timestamp: tuple.Timestamp,
+			TaskID:    tuple.TaskID,
 		}
 
 		// Output structured format with OriginalTupleId and OutputTuples
 		output := map[string]interface{}{
-			"OriginalTupleId": tuple.ID,
-			"OutputTuples":    outputTuples,
+			"OriginalTupleId":       tuple.ID,
+			"OriginalTupleSenderId": tuple.SenderID,
+			"OutputTuple":           outputTuple,
 		}
 
 		outputJSON, err := json.Marshal(output)

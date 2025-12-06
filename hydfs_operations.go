@@ -173,9 +173,9 @@ func (s *Server) handleAppend(localFilename, hyDFSfilename string) {
 			}
 		}
 		if successCount == 0 {
-			ConsolePrintf("APPEND FAILED: all replicas failed for file %s\n", hyDFSfilename)
+			LogInfo(true, "APPEND FAILED: all replicas failed for file %s\n", hyDFSfilename)
 		} else {
-			ConsolePrintf("File Append completed: %s -> %s (received %d/%d responses)\n", localFilename, hyDFSfilename, successCount, len(targetMembers))
+			LogInfo(true, "File Append completed: %s -> %s (received %d/%d responses)\n", localFilename, hyDFSfilename, successCount, len(targetMembers))
 		}
 		close(doneChan)
 	}()
@@ -674,10 +674,10 @@ func (s *Server) AppendOrCreateFromBuffer(hyDFSfilename string, data []byte) {
 	doneChan := make(chan struct{})
 	for _, targetMember := range targetMembers {
 		go func(addr string) {
-			ConsolePrintf("HyDFS WAL: Sending append to %s | %s...\n",
+			LogInfo(true, "HyDFS WAL: Sending append to %s | %s...\n",
 				AddressToVMName[addr], convertToGRPCAddress(addr))
 			if err := s.SendAppendToNode(addr, data, appendInfo); err != nil {
-				ConsolePrintf("HyDFS WAL: Error sending append to %s: %v\n", convertToGRPCAddress(addr), err)
+				LogInfo(true, "HyDFS WAL: Error sending append to %s: %v\n", convertToGRPCAddress(addr), err)
 				successChan <- false
 			} else {
 				successChan <- true
@@ -693,9 +693,9 @@ func (s *Server) AppendOrCreateFromBuffer(hyDFSfilename string, data []byte) {
 			}
 		}
 		if successCount == 0 {
-			ConsolePrintf("HyDFS WAL: APPEND FAILED: all replicas failed for file %s\n", hyDFSfilename)
+			LogInfo(true, "HyDFS WAL: APPEND FAILED: all replicas failed for file %s\n", hyDFSfilename)
 		} else {
-			ConsolePrintf("HyDFS WAL: Append completed for file %s (received %d/%d responses)\n",
+			LogInfo(true, "HyDFS WAL: Append completed for file %s (received %d/%d responses)\n",
 				hyDFSfilename, successCount, len(targetMembers))
 		}
 		close(doneChan)

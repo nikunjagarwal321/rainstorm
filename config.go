@@ -25,6 +25,7 @@ var InitialMessageDropRate = 0.0
 var AckTimeout = 1 * time.Second
 var ReadTimeout = 1 * time.Second
 var ReplicationFactor = 3
+var AutoscaleInterval = 1 * time.Second
 
 // Use gossipOrSwimPingInterval and GossipFanout in conjunction
 

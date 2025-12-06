@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -20,22 +19,6 @@ import (
 )
 
 const metricsCollectionInterval = 2 * time.Second
-
-// TaskMetrics represents metrics for a task
-type TaskMetrics struct {
-	TaskID          string
-	TuplesProcessed int64
-	TuplesSent      int64
-	TuplesReceived  int64
-	Throughput      float64 // Tuples per second
-}
-
-// metricsHistory holds previous metrics snapshot data used to compute throughput.
-type metricsHistory struct {
-	LastProcessed int64
-	LastReceived  int64
-	LastReported  time.Time
-}
 
 // TaskInfo represents task information needed by NodeManager for management
 type TaskInfo struct {
@@ -62,34 +45,6 @@ type NodeManager struct {
 	metricsHistory map[string]metricsHistory  // Internal history for throughput calculations
 	eofReceived    map[string]map[string]bool // Map of taskID -> upstreamTaskID -> received (tracks EOF from upstream tasks)
 	mu             sync.RWMutex               // Mutex for thread-safe access
-}
-
-// incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
-func (nm *NodeManager) incrementTaskMetrics(taskID string, incProcessed, incSent, incReceived bool) {
-	if taskID == "" {
-		return
-	}
-
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
-
-	metrics, exists := nm.Metrics[taskID]
-	if !exists {
-		metrics = &TaskMetrics{TaskID: taskID}
-		nm.Metrics[taskID] = metrics
-	}
-
-	if incProcessed {
-		metrics.TuplesProcessed++
-	}
-
-	if incSent {
-		metrics.TuplesSent++
-	}
-
-	if incReceived {
-		metrics.TuplesReceived++
-	}
 }
 
 // NewNodeManager creates a new node manager instance
@@ -202,11 +157,11 @@ func (nm *NodeManager) InitializeTask(task *Task, jobSpec *JobSpec, sourceDir st
 
 	// Initialize ExactlyOnceManager only if exactly-once or autoscale is enabled.
 	var exactlyOnceMgr *ExactlyOnceManager = nil
-	if task.ExactlyOnce || task.AutoscaleMode {
-		// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
-		// upstream from its background flush loop once WAL is durable.
-		exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, nm, task)
-	}
+
+	// Pass NodeManager and task to ExactlyOnceManager so it can send ACKs
+	// upstream from its background flush loop once WAL is durable.
+	exactlyOnceMgr = NewExactlyOnceManager(false, isFinalStage, nm, task)
+
 	taskInfo := &TaskInfo{
 		TaskID:         task.TaskID,
 		Task:           task,
@@ -317,18 +272,6 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 	return nil
 }
 
-// startMonitor starts a goroutine that periodically collects metrics and task status
-// and sends them to the leader
-func (nm *NodeManager) startMonitor() {
-	// Monitor interval: collect and send metrics every metricsCollectionInterval
-	ticker := time.NewTicker(metricsCollectionInterval)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		nm.collectAndSendMetrics()
-	}
-}
-
 // isProcessAlive checks if a process is still alive by sending signal 0
 // Signal 0 is a no-op signal used to check if process exists without affecting it
 func (nm *NodeManager) isProcessAlive(process *os.Process) bool {
@@ -349,96 +292,6 @@ func (nm *NodeManager) isProcessAlive(process *os.Process) bool {
 		return false
 	}
 	return true
-}
-
-// collectAndSendMetrics collects current metrics and task status, then sends to leader
-func (nm *NodeManager) collectAndSendMetrics() {
-	if nm.leaderAddress == "" {
-		// Leader address not set yet, skip this cycle
-		return
-	}
-
-	nm.mu.Lock()
-	now := time.Now()
-
-	// Check process status for all tasks and update TaskStatus accordingly
-	for taskID, taskInfo := range nm.TaskInfos {
-		alive := nm.isProcessAlive(taskInfo.Process)
-		if !alive && nm.TaskStatus[taskID] == TaskRunning {
-			// Process died but status was still running - update to failed
-			nm.TaskStatus[taskID] = TaskFailed
-			LogInfo(true, "NodeManager: Task %s process (PID: %d) is dead, updating status to Failed", taskID, taskInfo.PID)
-		}
-	}
-
-	// Update throughput for each task based on TuplesReceived delta over time
-	for taskID, metrics := range nm.Metrics {
-		history := nm.metricsHistory[taskID]
-		intervalSeconds := metricsCollectionInterval.Seconds()
-		var delta int64
-
-		if history.LastReported.IsZero() {
-			// First report: treat the cumulative received count as occurring over the default interval
-			delta = metrics.TuplesReceived
-		} else {
-			if elapsed := now.Sub(history.LastReported).Seconds(); elapsed > 0 {
-				intervalSeconds = elapsed
-			}
-			delta = metrics.TuplesReceived - history.LastReceived
-			if delta < 0 {
-				// Guard against counter reset; treat as absolute value since last snapshot
-				delta = metrics.TuplesReceived
-			}
-		}
-
-		if intervalSeconds > 0 {
-			metrics.Throughput = float64(delta) / intervalSeconds
-		} else {
-			metrics.Throughput = 0
-		}
-
-		nm.metricsHistory[taskID] = metricsHistory{
-			LastProcessed: metrics.TuplesProcessed,
-			LastReceived:  metrics.TuplesReceived,
-			LastReported:  now,
-		}
-
-	}
-
-	// Collect task metrics
-	taskMetrics := make([]*TaskMetrics, 0, len(nm.Metrics))
-	for _, metrics := range nm.Metrics {
-		// Create a copy to avoid race conditions
-		metricsCopy := *metrics
-		taskMetrics = append(taskMetrics, &metricsCopy)
-	}
-
-	// Collect task status
-	taskStatus := make([]*TaskStatusReport, 0, len(nm.TaskStatus))
-	for taskID, status := range nm.TaskStatus {
-		taskStatus = append(taskStatus, &TaskStatusReport{
-			TaskID: taskID,
-			Status: status,
-		})
-	}
-	nm.mu.Unlock()
-
-	// Create report
-	report := &NodeMetricsReport{
-		NodeID:      nm.NodeID,
-		TaskMetrics: taskMetrics,
-		TaskStatus:  taskStatus,
-	}
-
-	// Send to leader via RPC
-	if nm.server != nil {
-		_, err := CallReportMetrics(nm.leaderAddress, report, nm.server)
-		if err != nil {
-			LogError(true, "NodeManager: Failed to send metrics to leader %s: %v", nm.leaderAddress, err)
-		} else {
-			LogInfo(false, "NodeManager: Sent metrics to leader (tasks: %d, metrics: %d)", len(taskStatus), len(taskMetrics))
-		}
-	}
 }
 
 // startCommandProcess creates a separate process to run the task's executable command
@@ -580,51 +433,41 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 			continue
 		}
 
-		// Extract OutputTuples array
-		outputTuplesRaw, ok := outputData["OutputTuples"]
-		if !ok {
-			LogError(true, "NodeManager: Task %s: Missing OutputTuples on line %d", task.TaskID, lineNum)
+		originalTupleSenderId, _ := outputData["OriginalTupleSenderId"].(string)
+
+		// Extract OutputTuple
+		if _, ok := outputData["OutputTuple"]; !ok {
+			LogError(true, "NodeManager: Task %s: Missing OutputTuple on line %d", task.TaskID, lineNum)
 			continue
 		}
 
-		// Convert to []Tuple
-		outputTuplesJSON, err := json.Marshal(outputTuplesRaw)
+		outputTupleRaw, _ := outputData["OutputTuple"]
+		outputTupleJSON, err := json.Marshal(outputTupleRaw)
 		if err != nil {
-			LogError(true, "NodeManager: Task %s: Failed to marshal OutputTuples on line %d: %v", task.TaskID, lineNum, err)
+			LogError(true, "NodeManager: Task %s: Failed to marshal OutputTuple on line %d: %v", task.TaskID, lineNum, err)
 			continue
 		}
 
-		var outputTuples []Tuple
-		if err := json.Unmarshal(outputTuplesJSON, &outputTuples); err != nil {
+		var outputTuple Tuple
+		if err := json.Unmarshal(outputTupleJSON, &outputTuple); err != nil {
 			LogError(true, "NodeManager: Task %s: Failed to unmarshal OutputTuples on line %d: %v", task.TaskID, lineNum, err)
 			continue
 		}
 
-		// Set expected output count based on array length
-		outputCount := len(outputTuples)
-		if taskInfo.ExactlyOnceMgr != nil {
-			taskInfo.ExactlyOnceMgr.SetExpectedOutputCount(originalID, outputCount)
+		// Create ProcessedTuple type log Record
+		pt := &ProcessedTuple{
+			ReceivedTuple: &ReceivedTuple{
+				TupleID:  originalID,
+				SenderID: originalTupleSenderId,
+			},
+			ToSendTuple: &SentTuple{
+				Tuple: &outputTuple,
+			},
 		}
 
-		// Process each tuple in the array
-		for i := range outputTuples {
-			tuple := &outputTuples[i]
-			// Set sender ID to this task
-			tuple.SenderID = task.TaskID
+		taskInfo.ExactlyOnceMgr.logRecord("PROCESSED", originalID, pt)
 
-			// Forward tuple to downstream tasks (this will add to sent_tuples if exactly-once is enabled)
-			nm.forwardTupleToDownstream(task, taskInfo, tuple, originalID)
-
-			// Increment output count for the original tuple
-			if taskInfo.ExactlyOnceMgr != nil {
-				taskInfo.ExactlyOnceMgr.IncrementOutputCount(originalID)
-			}
-		}
-
-		// Increment processed tuple count (one per original input tuple)
-		nm.incrementTaskMetrics(task.TaskID, true, false, false)
-
-		LogInfo(true, "NodeManager: Task %s: Processed %d output tuples for original_id=%s", task.TaskID, outputCount, originalID)
+		LogInfo(true, "NodeManager: Task %s: Processed output tuple for original_id=%s", task.TaskID, originalID)
 	}
 
 	// Check for scanner errors
@@ -633,123 +476,6 @@ func (nm *NodeManager) readTaskOutput(task *Task, taskInfo *TaskInfo) {
 	} else {
 		LogInfo(true, "NodeManager: Task %s: Stdout pipe closed (process may have exited)", task.TaskID)
 	}
-}
-
-// forwardTupleToDownstream forwards a tuple to a downstream task based on key hashing
-// If this is the final stage, it writes the tuple to the output file instead
-// originalID is the ID of the received tuple that generated this output (for exactly-once tracking)
-func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, tuple *Tuple, originalID string) {
-	// Check if this is the final stage (last processing stage)
-	// Stages are: 1, 2, ..., NStages (processing stages)
-	// Final stage = NStages
-	if nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages {
-		// This is the final stage - write to output file
-		nm.writeTupleToOutputFile(tuple)
-		return
-	}
-
-	if len(task.OutputTargets) == 0 {
-		// No downstream tasks - this might be a sink task
-		LogInfo(true, "NodeManager: Task %s: No downstream tasks for tuple ID=%s", task.TaskID, tuple.ID)
-		return
-	}
-
-	// Select downstream task based on key hashing
-	selectedTaskID, selectedAddr := nm.selectDownstreamTask(task, tuple.Key)
-	if selectedTaskID == "" || selectedAddr == "" {
-		LogError(true, "NodeManager: Task %s: Failed to select downstream task for tuple ID=%s (key=%s)",
-			task.TaskID, tuple.ID, tuple.Key)
-		return
-	}
-
-	// Create the tuple for the selected downstream task
-	forwardTuple := Tuple{
-		ID:        tuple.ID,
-		Key:       tuple.Key,
-		Value:     tuple.Value,
-		Timestamp: tuple.Timestamp,
-		SenderID:  tuple.SenderID,
-		TaskID:    selectedTaskID, // Set target task ID for routing
-	}
-
-	// Send tuple to the selected downstream task via Rainstorm TCP RPC
-	// Exactly-once semantics: tracking happens inside SendTuple if manager is provided
-	// Note: We don't mark as processed here - that happens when all outputs are sent
-	// (handled by IncrementOutputCount in readTaskOutput)
-	var exactlyOnceMgr *ExactlyOnceManager
-	if taskInfo.ExactlyOnceMgr != nil {
-		exactlyOnceMgr = taskInfo.ExactlyOnceMgr
-	}
-	_, err := SendTuple(selectedAddr, &forwardTuple, exactlyOnceMgr, originalID)
-	if err != nil {
-		LogError(true, "NodeManager: Task %s: Failed to forward tuple ID=%s (key=%s) to downstream task %s at %s: %v",
-			task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr, err)
-		return
-	}
-
-	// Increment sent tuple count for this task
-	nm.incrementTaskMetrics(task.TaskID, false, true, false)
-
-	LogInfo(true, "NodeManager: Task %s: Forwarded tuple ID=%s (key=%s) to downstream task %s at %s",
-		task.TaskID, tuple.ID, tuple.Key, selectedTaskID, selectedAddr)
-}
-
-// MergeWalForTask merges the WAL of a killed task into the WAL of a surviving
-// task on this node. It does this purely via existing HyDFS operations:
-//  1. GET the old task's WAL file from HyDFS to this node
-//  2. Use the existing HyDFS append path (handleAppend) to append that local
-//     file as a single append into the surviving task's WAL file in HyDFS.
-func (nm *NodeManager) MergeWalForTask(oldTaskID, keepTaskID string) error {
-	if nm.server == nil {
-		return fmt.Errorf("server is nil")
-	}
-
-	if oldTaskID == "" || keepTaskID == "" {
-		return fmt.Errorf("oldTaskID or keepTaskID is empty")
-	}
-
-	oldWalHyDFS := "wal-" + oldTaskID + ".log"
-	keepWalHyDFS := "wal-" + keepTaskID + ".log"
-
-	LogInfo(true, "NodeManager: Merging WAL %s into %s", oldWalHyDFS, keepWalHyDFS)
-
-	// Step 1: GET old WAL from HyDFS to this node using existing HyDFS get path.
-	// This will download wal-oldTaskID.log into the node's LocalDirectory.
-	nm.server.handleGet(oldWalHyDFS, oldWalHyDFS)
-
-	// Step 2: Use existing HyDFS append API to append srcPath into keepWalHyDFS.
-	localDir := nm.server.LocalDirectory
-	if localDir == "" {
-		localDir = "."
-	}
-
-	srcPath := filepath.Join(localDir, oldWalHyDFS)
-
-	// If the source file doesn't exist (e.g., WAL was never created), just log and return.
-	if _, err := os.Stat(srcPath); err != nil {
-		if os.IsNotExist(err) {
-			LogInfo(true, "NodeManager: No WAL file %s found to merge (nothing to do)", srcPath)
-			return nil
-		}
-		return fmt.Errorf("failed to stat WAL file %s: %w", srcPath, err)
-	}
-
-	// Merge the old WAL's REC/SENT/ACK records into the surviving task's
-	// ExactlyOnceManager in-memory state, if available.
-	nm.mu.RLock()
-	keepTaskInfo, exists := nm.TaskInfos[keepTaskID]
-	nm.mu.RUnlock()
-	if exists && keepTaskInfo != nil && keepTaskInfo.ExactlyOnceMgr != nil {
-		LogInfo(true, "NodeManager: Merging in-memory exactly-once state for keep task %s from WAL %s", keepTaskID, srcPath)
-		keepTaskInfo.ExactlyOnceMgr.mergeStateFromLocalWal(srcPath)
-	} else {
-		LogInfo(true, "NodeManager: No ExactlyOnceMgr for keep task %s; skipping in-memory state merge", keepTaskID)
-	}
-
-	LogInfo(true, "NodeManager: Appending merged WAL file %s into HyDFS file %s", srcPath, keepWalHyDFS)
-	nm.server.handleAppend(srcPath, keepWalHyDFS)
-
-	return nil
 }
 
 // recordEOFReceived records that an EOF was received from an upstream task
@@ -869,64 +595,6 @@ func (nm *NodeManager) selectDownstreamTask(task *Task, key string) (string, str
 	return selectedTaskID, selectedAddr
 }
 
-// selectTaskByKey selects a task from a list of tasks based on key hashing.
-// When autoscale is enabled and a leader is present, this function will use
-// the leader's current topology and task statuses to determine the current
-// set of running stage-1 tasks, so that routing reflects dynamic autoscaling.
-// Otherwise, it falls back to the provided tasks slice.
-func selectTaskByKey(key string, tasks []*Task) *Task {
-	candidates := tasks
-
-	// If we have a leader with autoscale enabled, prefer the current set of
-	// running stage-1 tasks from the leader's topology.
-	if globalServer != nil && globalServer.Leader != nil {
-		l := globalServer.Leader
-		l.mu.RLock()
-		job := l.JobSpec
-		topology := l.Topology
-		taskStatuses := l.TaskStatuses
-		l.mu.RUnlock()
-
-		if job != nil && job.Autoscale && topology != nil {
-			dynamic := make([]*Task, 0)
-			for _, t := range topology.Tasks {
-				if t.Stage != 1 {
-					continue
-				}
-				// Prefer tasks that are reported as running when status is known.
-				if status, ok := taskStatuses[t.TaskID]; ok && status != TaskRunning {
-					continue
-				}
-				dynamic = append(dynamic, t)
-			}
-			if len(dynamic) > 0 {
-				candidates = dynamic
-			}
-		}
-	}
-
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	// Sort tasks by TaskID for deterministic routing
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].TaskID < candidates[j].TaskID
-	})
-
-	// Hash the key and select task using modulo
-	hash := hashKey(key)
-	selectedIndex := int(hash) % len(candidates)
-	return candidates[selectedIndex]
-}
-
-// hashKey hashes a key string to a uint32 value for routing
-func hashKey(key string) uint32 {
-	h := fnv.New32a()
-	h.Write([]byte(key))
-	return h.Sum32()
-}
-
 // writeTupleToOutputFile writes a tuple to the output file
 // Multiple tasks in the final stage may write to the same file, so we use append mode
 func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
@@ -979,40 +647,95 @@ func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
 	LogInfo(true, "NodeManager: Wrote tuple ID=%s to output file %s", tuple.ID, outputFile)
 }
 
-// GetAllTaskInfos returns all task infos on this node
-func (nm *NodeManager) GetAllTaskInfos() map[string]*TaskInfo {
-	nm.mu.RLock()
-	defer nm.mu.RUnlock()
+// forwardTupleToDownstream forwards a tuple to a downstream task based on key hashing
+func (nm *NodeManager) forwardTupleToDownstream(task *Task, taskInfo *TaskInfo, tuple *Tuple, originalID string) {
 
-	result := make(map[string]*TaskInfo)
-	for id, taskInfo := range nm.TaskInfos {
-		result[id] = taskInfo
+	// If final stage → write output
+	if nm.currentJobSpec != nil && task.Stage == nm.currentJobSpec.NStages {
+		nm.writeTupleToOutputFile(tuple)
+		return
 	}
-	return result
+
+	if len(task.OutputTargets) == 0 {
+		LogInfo(true, "NodeManager: Task %s: No downstream tasks for tuple %s",
+			task.TaskID, tuple.ID)
+		return
+	}
+
+	// Select downstream task
+	targetTaskID, targetAddr := nm.resolveDownstream(task, tuple.Key)
+	if targetTaskID == "" || targetAddr == "" {
+		LogError(true, "NodeManager: Task %s: Failed to select downstream for tuple %s",
+			task.TaskID, tuple.ID)
+		return
+	}
+
+	forwardTuple := buildForwardTuple(tuple, targetTaskID)
+
+	// Exactly-once manager if applicable
+	var eom *ExactlyOnceManager
+	if taskInfo != nil {
+		eom = taskInfo.ExactlyOnceMgr
+	}
+
+	// Perform send
+	if err := sendTracked(targetAddr, forwardTuple, eom, originalID); err != nil {
+		LogError(true, "NodeManager: Task %s: Failed forwarding %s: %v",
+			task.TaskID, tuple.ID, err)
+		return
+	}
+
+	nm.incrementTaskMetrics(task.TaskID, true, false)
+	LogInfo(true, "NodeManager: Task %s: Forwarded tuple %s to %s",
+		task.TaskID, tuple.ID, targetTaskID)
 }
 
-// StartStreaming starts all tasks. Leader will stream data directly to stage 1 tasks.
-func (nm *NodeManager) StartStreaming() error {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
+func sendTracked(addr string, tuple *Tuple, eom *ExactlyOnceManager, originalID string) error {
+	_, err := SendTuple(addr, tuple, eom, originalID)
+	return err
+}
 
-	LogInfo(true, "NodeManager: Starting streaming for %d tasks", len(nm.TaskInfos))
+func buildForwardTuple(tuple *Tuple, targetTaskID string) *Tuple {
+	return &Tuple{
+		ID:        tuple.ID,
+		Key:       tuple.Key,
+		Value:     tuple.Value,
+		Timestamp: tuple.Timestamp,
+		SenderID:  tuple.SenderID,
+		TaskID:    targetTaskID,
+	}
+}
 
-	for taskID, taskInfo := range nm.TaskInfos {
-		status := nm.TaskStatus[taskID]
-		if status != TaskRunning {
-			return fmt.Errorf("task %s is not ready (status: %d)", taskID, status)
+func resolveWithAutoscale(key string, defaultTaskID, defaultAddr string, nm *NodeManager, task *Task, isSource bool) (string, string) {
+
+	taskID := defaultTaskID
+	addr := defaultAddr
+
+	if globalServer != nil && globalServer.Leader != nil {
+		l := globalServer.Leader
+		l.mu.RLock()
+		job := l.JobSpec
+		l.mu.RUnlock()
+
+		if job != nil && job.Autoscale {
+			if isSource {
+				if sel := selectTaskByKey(key, nil); sel != nil {
+					return sel.TaskID, sel.Address
+				}
+			}
+
+			if nm != nil && nm.currentJobSpec != nil && task != nil {
+				return nm.selectDownstreamTask(task, key)
+			}
 		}
-
-		task := taskInfo.Task
-		if task == nil {
-			return fmt.Errorf("task %s has nil Task reference", taskID)
-		}
-
-		// Task process is already running (started in initializeTask)
-		// Leader will stream data directly to stage 1 tasks
-		LogInfo(true, "NodeManager: Task %s (PID: %d, Stage: %d) is now running", taskID, taskInfo.PID, task.Stage)
 	}
 
-	return nil
+	return taskID, addr
+}
+
+func (nm *NodeManager) resolveDownstream(task *Task, key string) (string, string) {
+	if nm == nil || task == nil {
+		return "", ""
+	}
+	return nm.selectDownstreamTask(task, key)
 }

@@ -53,12 +53,12 @@ func (l *Leader) Autoscale() error {
 
 		// NOTE: As per spec: avg < LW -> decrease tasks; avg > HW -> increase tasks.
 		if avg < float64(lw) {
-			LogInfo(true, "Leader: Autoscale - stage %d: avg %.2f < LW=%d -> REMOVE 1 task", stage, avg, lw)
+			ConsolePrintf("Leader: Autoscale - stage %d: avg %.2f < LW=%d -> REMOVE 1 task", stage, avg, lw)
 			if err := l.scaleDownStage(stage); err != nil {
 				LogError(true, "Leader: Failed to scale down stage %d: %v", stage, err)
 			}
 		} else if avg > float64(hw) {
-			LogInfo(true, "Leader: Autoscale - stage %d: avg %.2f > HW=%d -> ADD 1 task", stage, avg, hw)
+			ConsolePrintf("Leader: Autoscale - stage %d: avg %.2f > HW=%d -> ADD 1 task", stage, avg, hw)
 			if err := l.scaleUpStage(stage); err != nil {
 				LogError(true, "Leader: Failed to scale up stage %d: %v", stage, err)
 			}
@@ -222,52 +222,46 @@ func (l *Leader) scaleDownStage(stage int) error {
 
 	// Pick a task to remove (simple heuristic: remove the last one in the slice),
 	// and also pick a surviving task in the same stage to own the merged WAL.
-	taskToRemove := stageTasks[len(stageTasks)-1]
-	taskID := taskToRemove.TaskID
+	taskToRemove := stageTasks[len(stageTasks)-1].TaskID
 
 	// Choose a "keep" task in the same stage (any task != taskToRemove).
 	keepTaskID := ""
 	for _, t := range stageTasks {
-		if t.TaskID != taskID {
+		if t.TaskID != taskToRemove {
 			keepTaskID = t.TaskID
 			break
 		}
 	}
-	if keepTaskID == "" {
-		// Should not happen because len(stageTasks) > 1, but guard anyway.
-		l.mu.Unlock()
-		return fmt.Errorf("no suitable survivor task found in stage %d to merge WAL for %s", stage, taskID)
-	}
 
-	nodeAddr, ok := l.Assignments[taskID]
+	nodeAddr, ok := l.Assignments[taskToRemove]
 	if !ok {
 		l.mu.Unlock()
-		return fmt.Errorf("no assignment found for task %s", taskID)
+		return fmt.Errorf("no assignment found for task %s", taskToRemove)
 	}
 
-	LogInfo(true, "Leader: Autoscale removing task %s from stage %d on node %s (keep task %s)", taskID, stage, nodeAddr, keepTaskID)
+	LogInfo(true, "Leader: Autoscale removing task %s from stage %d on node %s (keep task %s)", taskToRemove, stage, nodeAddr, keepTaskID)
 
 	// Remove references from previous and next stages.
 	for _, t := range l.Topology.Tasks {
 		// Remove from previous stage OutputTargets.
 		if stage > 1 && t.Stage == stage-1 {
-			delete(t.OutputTargets, taskID)
+			delete(t.OutputTargets, taskToRemove)
 		}
 		// Remove from next stage InputTasks.
 		if stage < l.JobSpec.NStages && t.Stage == stage+1 {
-			delete(t.InputTasks, taskID)
+			delete(t.InputTasks, taskToRemove)
 		}
 	}
 
 	// Remove from topology and assignments.
-	delete(l.Topology.Tasks, taskID)
-	delete(l.Assignments, taskID)
-	delete(l.Metrics, taskID)
+	delete(l.Topology.Tasks, taskToRemove)
+	delete(l.Assignments, taskToRemove)
+	delete(l.Metrics, taskToRemove)
 	l.mu.Unlock()
 
 	// Stop the task process on the target node.
-	if err := l.KillTaskOnNode(taskID, nodeAddr); err != nil {
-		return fmt.Errorf("failed to kill task %s on node %s: %w", taskID, nodeAddr, err)
+	if err := l.KillTaskOnNode(taskToRemove, nodeAddr); err != nil {
+		return fmt.Errorf("failed to kill task %s on node %s: %w", taskToRemove, nodeAddr, err)
 	}
 
 	// Trigger WAL merge on the node hosting the surviving task. We look up the
@@ -276,9 +270,9 @@ func (l *Leader) scaleDownStage(stage int) error {
 	keepNodeAddr, ok := l.Assignments[keepTaskID]
 	l.mu.RUnlock()
 	if ok && keepNodeAddr != "" {
-		if _, err := CallMergeWal(keepNodeAddr, taskID, keepTaskID, l.server); err != nil {
+		if _, err := CallMergeWal(keepNodeAddr, taskToRemove, keepTaskID, l.server); err != nil {
 			LogError(true, "Leader: MergeWal RPC failed for oldTask=%s keepTask=%s on node %s: %v",
-				taskID, keepTaskID, keepNodeAddr, err)
+				taskToRemove, keepTaskID, keepNodeAddr, err)
 		}
 	} else {
 		LogError(true, "Leader: Could not find assignment for keepTaskID=%s to trigger WAL merge", keepTaskID)

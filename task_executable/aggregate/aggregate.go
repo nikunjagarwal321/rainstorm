@@ -55,12 +55,11 @@ func main() {
 					Timestamp: time.Now(),
 				}
 
-				outputTuples := []Tuple{outputTuple}
-
 				// Output structured format with OriginalTupleId and OutputTuples
 				output := map[string]interface{}{
-					"OriginalTupleId": tuple.ID,
-					"OutputTuples":    outputTuples,
+					"OriginalTupleId":       tuple.ID,
+					"OriginalTupleSenderId": tuple.SenderID,
+					"OutputTuple":           outputTuple,
 				}
 
 				outputJSON, err := json.Marshal(output)
