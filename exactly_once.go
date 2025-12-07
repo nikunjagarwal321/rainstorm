@@ -596,28 +596,28 @@ func (eom *ExactlyOnceManager) startRetryLoop() {
 					destAddr := st.Destination
 
 					// When autoscale is enabled, redirect retries using the *current* topology.
-					// For source (leader) tasks, use the leader's current view of stage-1 tasks.
-					if globalServer != nil && globalServer.Leader != nil {
-						l := globalServer.Leader
-						l.mu.RLock()
-						job := l.JobSpec
-						l.mu.RUnlock()
+					// Source (leader) tasks rely on the leader's dynamic view of stage-1 tasks.
+					// Non-source tasks use their NodeManager's updated OutputTargets after topology updates.
+					if eom.isSource {
+						if globalServer != nil && globalServer.Leader != nil {
+							l := globalServer.Leader
+							l.mu.RLock()
+							job := l.JobSpec
+							l.mu.RUnlock()
 
-						if job != nil && job.Autoscale {
-							// Source (leader) case: no nm/task, so pick a current stage-1 task via selectTaskByKey.
-							if eom.isSource {
+							if job != nil && job.Autoscale {
 								if sel := selectTaskByKey(st.Tuple.Key, nil); sel != nil {
 									st.Tuple.TaskID = sel.TaskID
 									destAddr = sel.Address
 								}
-							} else if eom.nm != nil && eom.task != nil && eom.nm.currentJobSpec != nil {
-								// Non-source tasks: use NodeManager's downstream selection based on OutputTargets.
-								selectedTaskID, selectedAddr := eom.nm.selectDownstreamTask(eom.task, st.Tuple.Key)
-								if selectedTaskID != "" && selectedAddr != "" {
-									st.Tuple.TaskID = selectedTaskID
-									destAddr = selectedAddr
-								}
 							}
+						}
+					} else if eom.nm != nil && eom.task != nil && eom.nm.currentJobSpec != nil && eom.nm.currentJobSpec.Autoscale {
+						// Non-source tasks: use NodeManager's downstream selection based on current OutputTargets.
+						selectedTaskID, selectedAddr := eom.nm.selectDownstreamTask(eom.task, st.Tuple.Key)
+						if selectedTaskID != "" && selectedAddr != "" {
+							st.Tuple.TaskID = selectedTaskID
+							destAddr = selectedAddr
 						}
 					}
 
