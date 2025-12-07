@@ -586,7 +586,6 @@ func (l *Leader) startSourceTask(job *JobSpec, topology *Topology) {
 		LogInfo(true, "Leader: SourceDir is a file, reading directly: %s", job.SourceDir)
 		fileName := filepath.Base(job.SourceDir)
 		l.readFileAndEmitTuples(job.SourceDir, fileName, delay, stage1Tasks)
-		l.sendEOFToAllStage1Tasks(stage1Tasks)
 		return
 	}
 
@@ -606,22 +605,8 @@ func (l *Leader) startSourceTask(job *JobSpec, topology *Topology) {
 		filePath := filepath.Join(job.SourceDir, file.Name())
 		l.readFileAndEmitTuples(filePath, file.Name(), delay, stage1Tasks)
 	}
-	l.sendEOFToAllStage1Tasks(stage1Tasks)
 
 	LogInfo(true, "Leader: Finished reading all files from source directory")
-}
-
-func (l *Leader) sendEOFToAllStage1Tasks(stage1Tasks []*Task) {
-	// Send EOF
-	for _, t := range stage1Tasks {
-		_, err := SendEOF(t.Address, t.TaskID, "leader")
-		if err != nil {
-			LogError(true, "Leader: Failed to send EOF to task %s at %s: %v",
-				t.TaskID, t.Address, err)
-		} else {
-			LogInfo(true, "Leader: Sent EOF to task %s at %s", t.TaskID, t.Address)
-		}
-	}
 }
 
 // readFileAndEmitTuples reads a file and emits tuples for each line, routing to stage 1 tasks

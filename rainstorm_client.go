@@ -74,15 +74,6 @@ func SendACK(address string, tupleID string, taskID string) (interface{}, error)
 	return SendRainstormMessage(address, "ACK", ack)
 }
 
-// SendEOF sends an EOF control message to a Rainstorm server
-func SendEOF(address string, taskID string, senderID string) (interface{}, error) {
-	eof := map[string]string{
-		"task_id":   taskID,
-		"sender_id": senderID,
-	}
-	return SendRainstormMessage(address, "EOF", eof)
-}
-
 // SendControlMessage sends a control message to a Rainstorm server
 func SendControlMessage(address string, action string, params map[string]interface{}) (interface{}, error) {
 	control := map[string]interface{}{

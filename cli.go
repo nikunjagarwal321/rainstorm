@@ -429,34 +429,7 @@ func (s *Server) handleRainStorm(args []string) {
 
 	// Create StageOps - parse exe and args
 	// Format: "exe" or "exe::arg1::arg2::..." (using :: as delimiter)
-	stageOps := make([]StageOp, nStages)
-	for i := 0; i < nStages; i++ {
-		exeWithArgs := operationExes[i]
-
-		// Split by "::" to separate exe from args
-		parts := strings.Split(exeWithArgs, "::")
-		exe := parts[0]
-		var exeArgs []string
-
-		if len(parts) > 1 {
-			// Has arguments - everything after first part is an argument
-			exeArgs = parts[1:]
-		} else {
-			// No arguments
-			exeArgs = []string{}
-		}
-
-		stageOps[i] = StageOp{
-			Exe:  exe,
-			Args: exeArgs,
-		}
-
-		if len(exeArgs) > 0 {
-			LogInfo(true, "Parsed stage %d operation: exe=%s, args=%v", i+1, exe, exeArgs)
-		} else {
-			LogInfo(true, "Parsed stage %d operation: exe=%s", i+1, exe)
-		}
-	}
+	stageOps := buildStageOps(operationExes, nStages)
 
 	host, portStr, err := net.SplitHostPort(s.IntroducerAddr)
 	if err != nil {
@@ -509,6 +482,61 @@ func (s *Server) handleRainStorm(args []string) {
 			ConsolePrintf("Job submitted to leader successfully\n")
 		}
 	}
+}
+
+// buildStageOps parses operation executable strings into StageOp values.
+// Each operation string has format: "exe" or "exe::arg1::arg2::...".
+func buildStageOps(operationExes []string, nStages int) []StageOp {
+	stageOps := make([]StageOp, nStages)
+	for i := 0; i < nStages; i++ {
+		exeWithArgs := operationExes[i]
+
+		// Split by "::" to separate exe from args
+		parts := strings.Split(exeWithArgs, "::")
+		exe := parts[0]
+		var exeArgs []string
+
+		if len(parts) > 1 {
+			// Has arguments - everything after first part is an argument
+			exeArgs = parts[1:]
+		} else {
+			// No arguments
+			exeArgs = []string{}
+		}
+
+		stageOps[i] = StageOp{
+			Exe:  exe,
+			Args: exeArgs,
+		}
+
+		if len(exeArgs) > 0 {
+			LogInfo(true, "Parsed stage %d operation: exe=%s, args=%v", i+1, exe, exeArgs)
+		} else {
+			LogInfo(true, "Parsed stage %d operation: exe=%s", i+1, exe)
+		}
+	}
+
+	// If we have a filter followed by aggregate, move the first
+	// argument of aggregate to be the (optional) second argument
+	// of filter (used by filter as its 3rd process arg).
+	for i := 0; i < nStages-1; i++ {
+		curr := stageOps[i].Exe
+		next := stageOps[i+1].Exe
+
+		if strings.Contains(curr, "filter") && strings.Contains(next, "aggregate") && len(stageOps[i+1].Args) > 0 {
+			aggArg := stageOps[i+1].Args[0]
+
+			// Only add if filter doesn't already have a second argument.
+			if len(stageOps[i].Args) < 2 {
+				stageOps[i].Args = append(stageOps[i].Args, aggArg)
+			}
+
+			// Drop the argument from aggregate.
+			stageOps[i+1].Args = stageOps[i+1].Args[1:]
+		}
+	}
+
+	return stageOps
 }
 
 // sendSubmitJobToLeader sends job submission request to the leader (introducer)

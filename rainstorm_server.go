@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"time"
 )
 
 // RainstormMessage represents a message sent over the Rainstorm TCP RPC connection
@@ -104,8 +103,6 @@ func (s *Server) routeRainstormMessage(msg *RainstormMessage) (interface{}, erro
 		return s.handleTupleMessage(msg.Payload)
 	case "ACK":
 		return s.handleACKMessage(msg.Payload)
-	case "EOF":
-		return s.handleEOFMessage(msg.Payload)
 	default:
 		return nil, fmt.Errorf("unknown message type: %s", msg.Type)
 	}
@@ -270,101 +267,5 @@ func (s *Server) handleACKMessage(payload json.RawMessage) (interface{}, error) 
 	return map[string]interface{}{
 		"success": true,
 		"message": "ACK processed",
-	}, nil
-}
-
-// sendEOFTupleToTask creates an EOF tuple and sends it to a task's stdin pipe
-func (s *Server) sendEOFTupleToTask(taskID string, senderID string) error {
-	// Get task info
-	taskInfo, exists := s.NodeManager.GetTaskInfo(taskID)
-	if !exists {
-		return fmt.Errorf("task %s not found on this node", taskID)
-	}
-
-	// Create EOF tuple
-	eofTuple := Tuple{
-		ID:        fmt.Sprintf("EOF-%s-%d", taskID, time.Now().UnixNano()),
-		Key:       "",
-		Value:     "",
-		Timestamp: time.Now(),
-		SenderID:  senderID,
-		TaskID:    taskID,
-	}
-
-	// Set EOF flag
-	eof := true
-	eofTuple.EOF = &eof
-
-	// Write EOF tuple to the task's stdin pipe
-	if taskInfo.Stdin == nil {
-		return fmt.Errorf("stdin pipe not available for task %s", taskID)
-	}
-
-	// Marshal tuple to JSON and write to stdin
-	tupleJSON, err := json.Marshal(eofTuple)
-	if err != nil {
-		return fmt.Errorf("failed to marshal EOF tuple: %w", err)
-	}
-
-	// Write EOF tuple as JSON line (newline-terminated)
-	if _, err := taskInfo.Stdin.Write(append(tupleJSON, '\n')); err != nil {
-		return fmt.Errorf("failed to write EOF tuple to task stdin: %w", err)
-	}
-
-	LogInfo(true, "Rainstorm: Routed EOF tuple to task %s (PID=%d)", taskID, taskInfo.PID)
-	return nil
-}
-
-// handleEOFMessage handles EOF control messages
-func (s *Server) handleEOFMessage(payload json.RawMessage) (interface{}, error) {
-	var eofData map[string]string
-	if err := json.Unmarshal(payload, &eofData); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal EOF: %w", err)
-	}
-
-	taskID, ok := eofData["task_id"]
-	if !ok {
-		return nil, fmt.Errorf("invalid EOF format - missing task_id")
-	}
-
-	senderID, ok := eofData["sender_id"]
-	if !ok {
-		return nil, fmt.Errorf("invalid EOF format - missing sender_id")
-	}
-
-	LogInfo(true, "Rainstorm: Received EOF message for task %s from sender %s", taskID, senderID)
-
-	allReceived, err := s.NodeManager.recordEOFReceived(taskID, senderID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to record EOF: %w", err)
-	}
-
-	// If not all upstream tasks have sent EOF, just acknowledge
-	if !allReceived {
-		return map[string]interface{}{
-			"success": true,
-			"message": "EOF recorded, waiting for other upstream tasks",
-			"task_id": taskID,
-		}, nil
-	}
-
-	// All upstream tasks have sent EOF - send EOF tuple to task stdin and broadcast to downstream
-	LogInfo(true, "Rainstorm: All upstream tasks sent EOF for task %s, sending EOF tuple and broadcasting", taskID)
-
-	if err := s.sendEOFTupleToTask(taskID, senderID); err != nil {
-		return nil, fmt.Errorf("failed to send EOF tuple to task: %w", err)
-	}
-
-	if err := s.NodeManager.SendEOFToDownstream(taskID); err != nil {
-		LogError(true, "Rainstorm: Failed to broadcast EOF to downstream tasks for task %s: %v", taskID, err)
-	}
-
-	// Clear EOF tracking after processing
-	s.NodeManager.clearEOFTracking(taskID)
-
-	return map[string]interface{}{
-		"success": true,
-		"message": "EOF message processed and broadcast to downstream tasks",
-		"task_id": taskID,
 	}, nil
 }

@@ -43,43 +43,39 @@ func main() {
 			continue
 		}
 
-		// Check if this is an EOF tuple
+		// If this is an EOF tuple, ignore it in streaming mode
 		if tuple.EOF != nil && *tuple.EOF {
-			// EOF received - output aggregated counts
-			for key, count := range keyCounts {
-				// Create output tuple with count as value
-				outputTuple := Tuple{
-					ID:        fmt.Sprintf("agg-%s", key),
-					Key:       key,
-					Value:     fmt.Sprintf("%d", count),
-					Timestamp: time.Now(),
-				}
-
-				outputTuples := []Tuple{outputTuple}
-
-				// Output structured format with OriginalTupleId and OutputTuples
-				output := map[string]interface{}{
-					"OriginalTupleId": tuple.ID,
-					"OutputTuples":    outputTuples,
-				}
-
-				outputJSON, err := json.Marshal(output)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error marshaling output: %v\n", err)
-					continue
-				}
-
-				// Write to stdout
-				fmt.Println(string(outputJSON))
-			}
-
-			// Clear counts after output
-			keyCounts = make(map[string]int)
 			continue
 		}
 
-		// Not an EOF tuple - increment count for this key
+		// Not an EOF tuple - increment count for this key and output immediately
 		keyCounts[tuple.Key]++
+		count := keyCounts[tuple.Key]
+
+		// Create output tuple with current count as value
+		outputTuple := Tuple{
+			ID:        tuple.ID,
+			Key:       tuple.Key,
+			Value:     fmt.Sprintf("%d", count),
+			Timestamp: time.Now(),
+		}
+
+		outputTuples := []Tuple{outputTuple}
+
+		// Output structured format with OriginalTupleId and OutputTuples
+		output := map[string]interface{}{
+			"OriginalTupleId": tuple.ID,
+			"OutputTuples":    outputTuples,
+		}
+
+		outputJSON, err := json.Marshal(output)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error marshaling output: %v\n", err)
+			continue
+		}
+
+		// Write to stdout
+		fmt.Println(string(outputJSON))
 	}
 
 	// Check for scanner errors

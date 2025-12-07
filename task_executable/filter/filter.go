@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,6 +22,23 @@ type Tuple struct {
 	OriginalID string // Original input tuple ID that generated this output
 }
 
+// nthCSVCell returns the 1-based nth cell from a CSV line, handling quoted
+// fields that may contain commas. It returns ok=false if parsing fails or
+// the requested cell does not exist.
+func nthCSVCell(line string, n int) (cell string, ok bool) {
+	if n <= 0 {
+		return "", false
+	}
+	r := csv.NewReader(strings.NewReader(line))
+	r.FieldsPerRecord = -1
+
+	record, err := r.Read()
+	if err != nil || len(record) < n {
+		return "", false
+	}
+	return strings.TrimSpace(record[n-1]), true
+}
+
 func main() {
 	// Check for pattern argument
 	if len(os.Args) < 2 {
@@ -29,6 +48,15 @@ func main() {
 	}
 
 	pattern := os.Args[1]
+
+	// Optional: 1-based column index for comma-separated Value
+	colIndex := 0
+	if len(os.Args) >= 3 {
+		if idx, err := strconv.Atoi(os.Args[2]); err == nil && idx > 0 {
+			colIndex = idx
+		}
+	}
+
 	scanner := bufio.NewScanner(os.Stdin)
 
 	// Read lines from stdin
@@ -44,17 +72,25 @@ func main() {
 		var tuple Tuple
 		if err := json.Unmarshal([]byte(line), &tuple); err != nil {
 			// If it's not valid JSON, check if the line itself contains the pattern
-			if strings.Contains(line, pattern) {
-				fmt.Println(line)
-			}
 			continue
 		}
 
 		// Check if the tuple's Value contains the pattern (case-sensitive)
-		// Also check Key in case the pattern is in the key
 		outputTuples := make([]Tuple, 0)
 
-		if strings.Contains(tuple.Value, pattern) || strings.Contains(tuple.Key, pattern) {
+		if strings.Contains(tuple.Value, pattern) {
+			// If a column index is provided, use the Nth CSV cell from Value
+			// as both Key and Value.
+			if colIndex > 0 {
+				if cell, ok := nthCSVCell(tuple.Value, colIndex); ok && cell != "" {
+					tuple.Key = cell
+					tuple.Value = cell
+				} else {
+					// If the requested cell doesn't exist, don't emit this tuple.
+					continue
+				}
+			}
+
 			// Set OriginalID to track which input tuple generated this output
 			if tuple.OriginalID == "" {
 				tuple.OriginalID = tuple.ID

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,6 +21,38 @@ type Tuple struct {
 	TaskID    string
 }
 
+// firstNCSVCells returns a CSV string containing the first n cells from a CSV line,
+// correctly handling quoted fields that may contain commas.
+func firstNCSVCells(line string, n int) (string, error) {
+	r := csv.NewReader(strings.NewReader(line))
+	// Allow variable number of fields
+	r.FieldsPerRecord = -1
+
+	record, err := r.Read()
+	if err != nil {
+		return "", err
+	}
+	if len(record) == 0 {
+		return "", nil
+	}
+	if len(record) > n {
+		record = record[:n]
+	}
+
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	if err := w.Write(record); err != nil {
+		return "", err
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return "", err
+	}
+
+	// csv.Writer adds a trailing newline; trim it.
+	return strings.TrimRight(buf.String(), "\r\n"), nil
+}
+
 func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 
@@ -34,46 +68,34 @@ func main() {
 		// Parse JSON tuple
 		var tuple Tuple
 		if err := json.Unmarshal([]byte(line), &tuple); err != nil {
-			// If it's not valid JSON, try to transform it as a comma-separated line
-			fields := strings.Split(line, ",")
-			if len(fields) >= 3 {
-				// Output fields 1-3 (indices 0, 1, 2)
-				transformed := strings.Join(fields[0:3], ",")
+			// If it's not valid JSON, try to transform it as a CSV line
+			if transformed, err := firstNCSVCells(line, 3); err == nil && transformed != "" {
 				fmt.Println(transformed)
 			} else {
-				// Pass through if not enough fields
+				// Pass through if parsing fails
 				fmt.Println(line)
 			}
 			continue
 		}
 
-		// Transform the Value field: split by comma and output fields 1-3 as separate tuples
-		fields := strings.Split(tuple.Value, ",")
-
-		// Determine how many fields to output (up to 3)
-		numFields := len(fields)
-		if numFields > 3 {
-			numFields = 3
+		// Transform the Value field: keep only the first 3 CSV cells
+		trimmedValue := tuple.Value
+		if v, err := firstNCSVCells(tuple.Value, 3); err == nil && v != "" {
+			trimmedValue = v
 		}
 
 		// Create array of output tuples
-		outputTuples := make([]Tuple, 0, numFields)
+		outputTuples := make([]Tuple, 0)
 
-		if numFields > 0 {
-			// Output each of the first 3 fields as a separate tuple
-			for i := 0; i < numFields; i++ {
-				// Create a new tuple for each field
-				outputTuple := Tuple{
-					ID:        fmt.Sprintf("%s-%d", tuple.ID, i), // Unique ID for each output tuple
-					Key:       tuple.Key,
-					Value:     strings.TrimSpace(fields[i]), // Each field becomes a separate tuple value
-					Timestamp: tuple.Timestamp,
-					SenderID:  tuple.SenderID,
-					TaskID:    tuple.TaskID,
-				}
-				outputTuples = append(outputTuples, outputTuple)
-			}
+		outputTuple := Tuple{
+			ID:        tuple.ID,
+			Key:       tuple.Key,
+			Value:     trimmedValue,
+			Timestamp: tuple.Timestamp,
+			SenderID:  tuple.SenderID,
+			TaskID:    tuple.TaskID,
 		}
+		outputTuples = append(outputTuples, outputTuple)
 
 		// Output structured format with OriginalTupleId and OutputTuples
 		output := map[string]interface{}{

@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -50,18 +49,17 @@ type TaskInfo struct {
 
 // NodeManager manages all tasks running on a single node
 type NodeManager struct {
-	NodeID         string                     // Node identifier
-	TaskInfos      map[string]*TaskInfo       // Map of task ID to TaskInfo
-	TaskStatus     map[string]TaskStatus      // Map of task ID to TaskStatus
-	Metrics        map[string]*TaskMetrics    // Map of task ID to TaskMetrics
-	WALFiles       map[string]*os.File        // Map of task ID to WAL file handle (for exactly-once)
-	server         *Server                    // Reference to the server
-	currentJobSpec *JobSpec                   // Current job spec (set during InitializeTasks)
-	inputRate      int                        // Input rate (tuples per second)
-	leaderAddress  string                     // Leader address for sending metrics
-	metricsHistory map[string]metricsHistory  // Internal history for throughput calculations
-	eofReceived    map[string]map[string]bool // Map of taskID -> upstreamTaskID -> received (tracks EOF from upstream tasks)
-	mu             sync.RWMutex               // Mutex for thread-safe access
+	NodeID         string                    // Node identifier
+	TaskInfos      map[string]*TaskInfo      // Map of task ID to TaskInfo
+	TaskStatus     map[string]TaskStatus     // Map of task ID to TaskStatus
+	Metrics        map[string]*TaskMetrics   // Map of task ID to TaskMetrics
+	WALFiles       map[string]*os.File       // Map of task ID to WAL file handle (for exactly-once)
+	server         *Server                   // Reference to the server
+	currentJobSpec *JobSpec                  // Current job spec (set during InitializeTasks)
+	inputRate      int                       // Input rate (tuples per second)
+	leaderAddress  string                    // Leader address for sending metrics
+	metricsHistory map[string]metricsHistory // Internal history for throughput calculations
+	mu             sync.RWMutex              // Mutex for thread-safe access
 }
 
 // incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
@@ -112,7 +110,6 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 		WALFiles:       make(map[string]*os.File),
 		server:         server,
 		metricsHistory: make(map[string]metricsHistory),
-		eofReceived:    make(map[string]map[string]bool),
 	}
 	// Start monitor goroutine
 	go nm.startMonitor()
@@ -758,100 +755,6 @@ func (nm *NodeManager) MergeWalForTask(oldTaskID, keepTaskID string) error {
 	return nil
 }
 
-// recordEOFReceived records that an EOF was received from an upstream task
-// Returns true if all upstream tasks have now sent EOF
-func (nm *NodeManager) recordEOFReceived(taskID string, upstreamTaskID string) (bool, error) {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
-
-	// Get task info to check upstream tasks
-	taskInfo, exists := nm.TaskInfos[taskID]
-	if !exists {
-		return false, fmt.Errorf("task %s not found", taskID)
-	}
-
-	if taskInfo.Task == nil {
-		return false, fmt.Errorf("task %s is nil", taskID)
-	}
-
-	// Initialize EOF tracking for this task if needed
-	if nm.eofReceived[taskID] == nil {
-		nm.eofReceived[taskID] = make(map[string]bool)
-	}
-
-	// Mark this upstream task as having sent EOF
-	nm.eofReceived[taskID][upstreamTaskID] = true
-
-	// Count how many upstream tasks have sent EOF
-	receivedCount := len(nm.eofReceived[taskID])
-
-	// Get total number of upstream tasks (excluding "leader" if it exists)
-	upstreamTaskCount := len(taskInfo.Task.InputTasks)
-	// If leader is in InputTasks, we still count it as an upstream task
-	// So upstreamTaskCount is the total number of upstream tasks
-
-	LogInfo(true, "NodeManager: Task %s: Received EOF from upstream task %s (%d/%d upstream tasks)",
-		taskID, upstreamTaskID, receivedCount, upstreamTaskCount)
-
-	// Check if all upstream tasks have sent EOF
-	if receivedCount >= upstreamTaskCount {
-		LogInfo(true, "NodeManager: Task %s: All %d upstream tasks have sent EOF", taskID, upstreamTaskCount)
-		// Clear the tracking map after processing (in case we need to handle EOF again)
-		// We'll clear it after the EOF tuple is sent and broadcast is done
-		return true, nil
-	}
-
-	return false, nil
-}
-
-// clearEOFTracking clears the EOF tracking for a task (called after EOF is processed)
-func (nm *NodeManager) clearEOFTracking(taskID string) {
-	nm.mu.Lock()
-	defer nm.mu.Unlock()
-	delete(nm.eofReceived, taskID)
-}
-
-// SendEOFToDownstream sends EOF control messages to all downstream tasks for a given task
-func (nm *NodeManager) SendEOFToDownstream(taskID string) error {
-	nm.mu.RLock()
-	taskInfo, exists := nm.TaskInfos[taskID]
-	if !exists {
-		nm.mu.RUnlock()
-		return fmt.Errorf("task %s not found", taskID)
-	}
-	task := taskInfo.Task
-	nm.mu.RUnlock()
-
-	if task == nil {
-		return fmt.Errorf("task %s is nil", taskID)
-	}
-
-	if len(task.OutputTargets) == 0 {
-		LogInfo(true, "NodeManager: Task %s: No downstream tasks to send EOF to", taskID)
-		return nil
-	}
-
-	// Send EOF to all downstream tasks
-	var errors []error
-	for downstreamTaskID, downstreamAddr := range task.OutputTargets {
-		_, err := SendEOF(downstreamAddr, downstreamTaskID, taskID)
-		if err != nil {
-			LogError(true, "NodeManager: Task %s: Failed to send EOF to downstream task %s at %s: %v",
-				taskID, downstreamTaskID, downstreamAddr, err)
-			errors = append(errors, fmt.Errorf("downstream task %s: %w", downstreamTaskID, err))
-		} else {
-			LogInfo(true, "NodeManager: Task %s: Sent EOF to downstream task %s at %s",
-				taskID, downstreamTaskID, downstreamAddr)
-		}
-	}
-
-	if len(errors) > 0 {
-		return fmt.Errorf("failed to send EOF to %d downstream tasks: %v", len(errors), errors)
-	}
-
-	return nil
-}
-
 // selectDownstreamTask selects a downstream task based on key hashing
 // Returns the selected task ID and address, or empty strings if no downstream tasks exist
 func (nm *NodeManager) selectDownstreamTask(task *Task, key string) (string, string) {
@@ -936,12 +839,6 @@ func hashKey(key string) uint32 {
 // writeTupleToOutputFile writes a tuple to the output file
 // Multiple tasks in the final stage may write to the same file, so we use append mode
 func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
-	// Do not write EOF control tuples into the final output file.
-	// EOF tuples are used only as control signals within the topology.
-	if (tuple.EOF != nil && *tuple.EOF) || strings.HasPrefix(tuple.ID, "EOF-") {
-		LogInfo(true, "NodeManager: Skipping EOF tuple ID=%s for output file", tuple.ID)
-		return
-	}
 
 	if nm.currentJobSpec == nil || nm.currentJobSpec.DestFile == "" {
 		LogError(true, "NodeManager: Cannot write tuple - DestFile not set in JobSpec")
