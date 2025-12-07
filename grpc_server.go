@@ -232,7 +232,7 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 		})
 	}
 
-	if strings.HasPrefix(filename, "waal-") {
+	if strings.HasPrefix(filename, "wal-") {
 		// Append directly to the main WAL file.
 		filePath := filepath.Join(hydfsDir, filename)
 		f, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
@@ -266,14 +266,20 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 		}
 	}
 
-	// Store/insert append to metadata
-	if err := h.server.Metadata.AppendToFile(filename, appendInfo); err != nil {
-		return stream.SendAndClose(&pb.UploadStatus{
-			Success: false,
-			Message: fmt.Sprintf("append metadata update failed: %v", err),
-		})
+	// Store/insert append to metadata for regular files.
+	// For WAL files (wal- prefix), we keep the on-disk WAL as a single file and
+	// skip per-append metadata entries to avoid bloating HyDFS metadata.
+	if !strings.HasPrefix(filename, "wal-") {
+		if err := h.server.Metadata.AppendToFile(filename, appendInfo); err != nil {
+			return stream.SendAndClose(&pb.UploadStatus{
+				Success: false,
+				Message: fmt.Sprintf("append metadata update failed: %v", err),
+			})
+		}
+		LogInfo(true, "Stored append metadata for file: %s, appendId: %s\n", filename, appendId)
+	} else {
+		LogInfo(true, "Skipping metadata append entry for WAL file: %s (appendId: %s)\n", filename, appendId)
 	}
-	LogInfo(true, "Stored append metadata for file: %s, appendId: %s\n", filename, appendId)
 
 	return stream.SendAndClose(&pb.UploadStatus{
 		Success: true,
