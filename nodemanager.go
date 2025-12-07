@@ -294,6 +294,12 @@ func (nm *NodeManager) KillTaskProcess(taskID string) error {
 
 	LogInfo(true, "NodeManager: Killing process for task %s (PID: %d)", taskID, taskInfo.PID)
 
+	// Stop exactly-once background goroutines (retry + ACK flush) for this task,
+	// if enabled, so that they don't continue running after the task is killed.
+	if taskInfo.ExactlyOnceMgr != nil {
+		taskInfo.ExactlyOnceMgr.Stop()
+	}
+
 	// Kill the process
 	err := taskInfo.Process.Kill()
 	if err != nil {

@@ -31,6 +31,7 @@ type SentTuple struct {
 	SentAt      time.Time
 	OriginalID  string // The ID of the received tuple that generated this output
 	Destination string // Destination task address
+	// NOTE: No per-tuple stop control here; lifecycle is tied to the owning ExactlyOnceManager.
 }
 
 // ExactlyOnceManager manages exactly-once semantics for a task
@@ -51,8 +52,14 @@ type ExactlyOnceManager struct {
 	pendingAcks []string // List of tuple IDs for which ACK should be sent to the sender
 	// nm and task are used by the background flush loop to send ACKs upstream
 	// via the parent Server once WAL records are durable.
-	nm   *NodeManager
+	nm *NodeManager
+	// task is the owning task, used primarily to route ACKs.
 	task *Task
+	// stopCh is closed when this manager should stop all background goroutines
+	// (retry loop, ACK flush loop). It is created in NewExactlyOnceManager and
+	// closed exactly once via Stop().
+	stopCh  chan struct{}
+	stopped bool
 }
 
 // NewExactlyOnceManager creates a new exactly-once manager. The NodeManager and
@@ -74,6 +81,7 @@ func NewExactlyOnceManager(isSource bool, isFinalStage bool, nm *NodeManager, ta
 		pendingAcks:    make([]string, 0),
 		nm:             nm,
 		task:           task,
+		stopCh:         make(chan struct{}),
 	}
 
 	// Best-effort restoration of state from existing logs. This is safe to call
@@ -92,6 +100,19 @@ func NewExactlyOnceManager(isSource bool, isFinalStage bool, nm *NodeManager, ta
 	}
 
 	return eom
+}
+
+// Stop cleanly stops all background goroutines owned by this ExactlyOnceManager
+// (retry loop and ACK flush loop). It is safe to call multiple times.
+func (eom *ExactlyOnceManager) Stop() {
+	eom.mu.Lock()
+	defer eom.mu.Unlock()
+	if eom.stopped {
+		return
+	}
+	eom.stopped = true
+	// Closing stopCh will unblock any select statements waiting on it.
+	close(eom.stopCh)
 }
 
 // AddReceivedTuple adds a tuple to the received tuples map
@@ -469,40 +490,47 @@ func (eom *ExactlyOnceManager) startAckFlushLoop() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			// Snapshot buffer and pending ACKs under lock.
-			eom.mu.Lock()
-			if len(eom.writeBuffer) == 0 && len(eom.pendingAcks) == 0 {
-				eom.mu.Unlock()
-				continue
-			}
-
-			bufCopy := append([]byte(nil), eom.writeBuffer...)
-			ids := append([]string(nil), eom.pendingAcks...)
-
-			eom.writeBuffer = eom.writeBuffer[:0]
-			eom.pendingAcks = eom.pendingAcks[:0]
-			eom.mu.Unlock()
-
-			// Write WAL buffer directly to HyDFS if possible.
-			if len(bufCopy) > 0 && eom.nm != nil && eom.nm.server != nil && eom.walFileName != "" {
-				eom.nm.server.AppendOrCreateFromBuffer(eom.walFileName, bufCopy)
-			}
-
-			// Send ACKs outside the lock.
-			if eom.nm != nil && eom.nm.server != nil && eom.task != nil {
-				for _, id := range ids {
-					// Look up the received tuple metadata to recover sender information.
-					eom.mu.RLock()
-					rt, ok := eom.receivedTuples[id]
-					eom.mu.RUnlock()
-					if !ok || rt == nil || rt.SenderID == "" {
-						continue
-					}
-					// Send each ACK in its own goroutine so slow network I/O does not
-					// block the flush loop.
-					go eom.nm.server.sendACKForTuple(rt.TupleID, rt.SenderID, eom.task)
+		for {
+			select {
+			case <-ticker.C:
+				// Snapshot buffer and pending ACKs under lock.
+				eom.mu.Lock()
+				if len(eom.writeBuffer) == 0 && len(eom.pendingAcks) == 0 {
+					eom.mu.Unlock()
+					continue
 				}
+
+				bufCopy := append([]byte(nil), eom.writeBuffer...)
+				ids := append([]string(nil), eom.pendingAcks...)
+
+				eom.writeBuffer = eom.writeBuffer[:0]
+				eom.pendingAcks = eom.pendingAcks[:0]
+				eom.mu.Unlock()
+
+				// Write WAL buffer directly to HyDFS if possible.
+				if len(bufCopy) > 0 && eom.nm != nil && eom.nm.server != nil && eom.walFileName != "" {
+					eom.nm.server.AppendOrCreateFromBuffer(eom.walFileName, bufCopy)
+				}
+
+				// Send ACKs outside the lock.
+				if eom.nm != nil && eom.nm.server != nil && eom.task != nil {
+					for _, id := range ids {
+						// Look up the received tuple metadata to recover sender information.
+						eom.mu.RLock()
+						rt, ok := eom.receivedTuples[id]
+						eom.mu.RUnlock()
+						if !ok || rt == nil || rt.SenderID == "" {
+							continue
+						}
+						// Send each ACK in its own goroutine so slow network I/O does not
+						// block the flush loop.
+						go eom.nm.server.sendACKForTuple(rt.TupleID, rt.SenderID, eom.task)
+					}
+				}
+			case <-eom.stopCh:
+				// Manager has been stopped; exit the loop.
+				LogInfo(true, "ExactlyOnce: Stopping ACK flush loop")
+				return
 			}
 		}
 	}()
@@ -548,51 +576,65 @@ func (eom *ExactlyOnceManager) startRetryLoop() {
 		ticker := time.NewTicker(exactlyOnceRetryInterval)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			eom.RetryPendingSends(exactlyOnceRetryInterval, func(st *SentTuple) error {
-				if st == nil || st.Tuple == nil || st.Destination == "" {
-					return nil
-				}
+		for {
+			select {
+			case <-ticker.C:
+				eom.RetryPendingSends(exactlyOnceRetryInterval, func(st *SentTuple) error {
+					if st == nil || st.Tuple == nil || st.Destination == "" {
+						return nil
+					}
 
-				// Default destination is the original one captured when the tuple was first sent.
-				destAddr := st.Destination
+					// After WAL merges during autoscale scale-down, some SentTuples may have
+					// originated from a killed task. Ensure that any retried sends use the
+					// *current* owning task as the sender so that downstream ACKs route
+					// back to the alive task instead of the dead one.
+					if eom.task != nil {
+						st.Tuple.SenderID = eom.task.TaskID
+					}
 
-				// When autoscale is enabled, redirect retries using the *current* topology.
-				// For source (leader) tasks, use the leader's current view of stage-1 tasks.
-				if globalServer != nil && globalServer.Leader != nil {
-					l := globalServer.Leader
-					l.mu.RLock()
-					job := l.JobSpec
-					l.mu.RUnlock()
+					// Default destination is the original one captured when the tuple was first sent.
+					destAddr := st.Destination
 
-					if job != nil && job.Autoscale {
-						// Source (leader) case: no nm/task, so pick a current stage-1 task via selectTaskByKey.
-						if eom.isSource {
-							if sel := selectTaskByKey(st.Tuple.Key, nil); sel != nil {
-								st.Tuple.TaskID = sel.TaskID
-								destAddr = sel.Address
-							}
-						} else if eom.nm != nil && eom.task != nil && eom.nm.currentJobSpec != nil {
-							// Non-source tasks: use NodeManager's downstream selection based on OutputTargets.
-							selectedTaskID, selectedAddr := eom.nm.selectDownstreamTask(eom.task, st.Tuple.Key)
-							if selectedTaskID != "" && selectedAddr != "" {
-								st.Tuple.TaskID = selectedTaskID
-								destAddr = selectedAddr
+					// When autoscale is enabled, redirect retries using the *current* topology.
+					// For source (leader) tasks, use the leader's current view of stage-1 tasks.
+					if globalServer != nil && globalServer.Leader != nil {
+						l := globalServer.Leader
+						l.mu.RLock()
+						job := l.JobSpec
+						l.mu.RUnlock()
+
+						if job != nil && job.Autoscale {
+							// Source (leader) case: no nm/task, so pick a current stage-1 task via selectTaskByKey.
+							if eom.isSource {
+								if sel := selectTaskByKey(st.Tuple.Key, nil); sel != nil {
+									st.Tuple.TaskID = sel.TaskID
+									destAddr = sel.Address
+								}
+							} else if eom.nm != nil && eom.task != nil && eom.nm.currentJobSpec != nil {
+								// Non-source tasks: use NodeManager's downstream selection based on OutputTargets.
+								selectedTaskID, selectedAddr := eom.nm.selectDownstreamTask(eom.task, st.Tuple.Key)
+								if selectedTaskID != "" && selectedAddr != "" {
+									st.Tuple.TaskID = selectedTaskID
+									destAddr = selectedAddr
+								}
 							}
 						}
 					}
-				}
 
-				// Pass eom as exactlyOnceMgr so retries remain tracked in sentTuples (SENT entries
-				// may be duplicated in the WAL, but the latest record wins on restore).
-				if _, err := SendTuple(destAddr, st.Tuple, eom, st.OriginalID); err != nil {
-					LogError(true, "ExactlyOnce: Failed to retry send for tuple ID=%s to %s: %v",
-						st.Tuple.ID, destAddr, err)
-					return err
-				}
-				LogInfo(true, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, destAddr)
-				return nil
-			})
+					// Pass eom as exactlyOnceMgr so retries remain tracked in sentTuples (SENT entries
+					// may be duplicated in the WAL, but the latest record wins on restore).
+					if _, err := SendTuple(destAddr, st.Tuple, eom, st.OriginalID); err != nil {
+						LogError(true, "ExactlyOnce: Failed to retry send for tuple ID=%s to %s: %v",
+							st.Tuple.ID, destAddr, err)
+						return err
+					}
+					LogInfo(true, "ExactlyOnce: Retried send for tuple ID=%s to %s", st.Tuple.ID, destAddr)
+					return nil
+				})
+			case <-eom.stopCh:
+				// Manager has been stopped; exit the loop.
+				return
+			}
 		}
 	}()
 }
