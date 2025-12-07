@@ -143,9 +143,6 @@ func (eom *ExactlyOnceManager) AddReceivedTuple(tuple *Tuple) bool {
 	}
 	eom.receivedTuples[tuple.ID] = rt
 
-	// Write a REC record to the unified exactly-once log (inputLog).
-	eom.logRecord("REC", tuple.ID, rt)
-
 	LogInfo(true, "ExactlyOnce: Added received tuple ID=%s (total received: %d)", tuple.ID, len(eom.receivedTuples))
 	return true
 }
@@ -176,6 +173,7 @@ func (eom *ExactlyOnceManager) SetExpectedOutputCount(tupleID string, count int)
 			// for filter tasks, no outputs are expected
 			// No outputs expected - mark as processed immediately
 			receivedTuple.Processed = true
+			eom.logRecord("REC", tupleID, receivedTuple)
 			eom.pendingAcks = append(eom.pendingAcks, tupleID)
 			LogInfo(true, "ExactlyOnce: Marked received tuple ID=%s as processed (0 outputs expected)", tupleID)
 			return true
@@ -205,6 +203,8 @@ func (eom *ExactlyOnceManager) IncrementOutputCount(tupleID string) bool {
 		// Check if all outputs have been sent
 		if receivedTuple.ExpectedOutputs > 0 && receivedTuple.OutputCount >= receivedTuple.ExpectedOutputs {
 			receivedTuple.Processed = true
+			// Write a REC record to the unified exactly-once log (inputLog).
+			eom.logRecord("REC", tupleID, receivedTuple)
 			eom.pendingAcks = append(eom.pendingAcks, tupleID)
 			LogInfo(true, "ExactlyOnce: Marked received tuple ID=%s as processed (all %d outputs sent)",
 				tupleID, receivedTuple.OutputCount)
@@ -487,7 +487,7 @@ func (eom *ExactlyOnceManager) logRecord(recType string, tupleID string, payload
 // fully-processed tuples via ackCallback.
 func (eom *ExactlyOnceManager) startAckFlushLoop() {
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
+		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {

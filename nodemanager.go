@@ -19,6 +19,7 @@ import (
 )
 
 const metricsCollectionInterval = 2 * time.Second
+const outputFlushInterval = 5 * time.Second
 
 // TaskMetrics represents metrics for a task
 type TaskMetrics struct {
@@ -60,6 +61,15 @@ type NodeManager struct {
 	leaderAddress  string                    // Leader address for sending metrics
 	metricsHistory map[string]metricsHistory // Internal history for throughput calculations
 	mu             sync.RWMutex              // Mutex for thread-safe access
+
+	// Buffered HyDFS output for final-stage tasks. Multiple final-stage tasks on
+	// a node append their JSON-line output into outputBuffer, which is flushed
+	// periodically to HyDFS via AppendOrCreateFromBuffer. Protected by
+	// outputBufferMu for safe concurrent access from task goroutines and the
+	// background flush loop.
+	outputBuffer    []byte
+	outputHydfsFile string
+	outputBufferMu  sync.Mutex
 }
 
 // incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
@@ -103,16 +113,20 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 	}
 
 	nm := &NodeManager{
-		NodeID:         calculatedNodeID,
-		TaskInfos:      make(map[string]*TaskInfo),
-		TaskStatus:     make(map[string]TaskStatus),
-		Metrics:        make(map[string]*TaskMetrics),
-		WALFiles:       make(map[string]*os.File),
-		server:         server,
-		metricsHistory: make(map[string]metricsHistory),
+		NodeID:          calculatedNodeID,
+		TaskInfos:       make(map[string]*TaskInfo),
+		TaskStatus:      make(map[string]TaskStatus),
+		Metrics:         make(map[string]*TaskMetrics),
+		WALFiles:        make(map[string]*os.File),
+		server:          server,
+		metricsHistory:  make(map[string]metricsHistory),
+		outputBuffer:    make([]byte, 0),
+		outputHydfsFile: "",
 	}
 	// Start monitor goroutine
 	go nm.startMonitor()
+	// Start background flush loop for buffered HyDFS output.
+	go nm.startOutputFlushLoop()
 	return nm
 }
 
@@ -329,6 +343,38 @@ func (nm *NodeManager) startMonitor() {
 
 	for range ticker.C {
 		nm.collectAndSendMetrics()
+	}
+}
+
+// startOutputFlushLoop periodically flushes any buffered final-stage output
+// tuples from outputBuffer to HyDFS using AppendOrCreateFromBuffer. This allows
+// tasks to write into an in-memory buffer while a single background goroutine
+// performs batched, replicated appends, similar to how WAL data is handled.
+func (nm *NodeManager) startOutputFlushLoop() {
+	ticker := time.NewTicker(outputFlushInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		// If server is not initialized yet, skip this cycle.
+		if nm.server == nil {
+			continue
+		}
+
+		nm.outputBufferMu.Lock()
+		if len(nm.outputBuffer) == 0 || nm.outputHydfsFile == "" {
+			nm.outputBufferMu.Unlock()
+			continue
+		}
+
+		// Snapshot buffer and target filename, then clear buffer so writers can
+		// continue without waiting on the HyDFS append.
+		bufCopy := append([]byte(nil), nm.outputBuffer...)
+		targetFile := nm.outputHydfsFile
+		nm.outputBuffer = nm.outputBuffer[:0]
+		nm.outputBufferMu.Unlock()
+
+		// Perform the actual HyDFS append outside the lock.
+		nm.server.AppendOrCreateFromBuffer(targetFile, bufCopy)
 	}
 }
 
@@ -837,49 +883,45 @@ func hashKey(key string) uint32 {
 }
 
 // writeTupleToOutputFile writes a tuple to the output file
-// Multiple tasks in the final stage may write to the same file, so we use append mode
+// Multiple tasks in the final stage may write to the same logical HyDFS file.
+// Instead of writing directly, we append JSON lines to an in-memory buffer
+// which is flushed periodically by startOutputFlushLoop.
 func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
-
 	if nm.currentJobSpec == nil || nm.currentJobSpec.DestFile == "" {
 		LogError(true, "NodeManager: Cannot write tuple - DestFile not set in JobSpec")
 		return
 	}
 
-	outputFile := nm.currentJobSpec.DestFile
-
-	// Ensure output file path is absolute
-	if !filepath.IsAbs(outputFile) {
-		absPath, err := filepath.Abs(outputFile)
-		if err != nil {
-			LogError(true, "NodeManager: Failed to convert DestFile to absolute path: %v", err)
-			// Try to use it as-is
-		} else {
-			outputFile = absPath
-		}
-	}
-
-	// Open file in append mode (create if doesn't exist)
-	file, err := os.OpenFile(outputFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		LogError(true, "NodeManager: Failed to open output file %s: %v", outputFile, err)
-		return
-	}
-	defer file.Close()
-
-	// Write tuple as JSON line (one tuple per line)
+	// Marshal tuple as JSON line (one tuple per line)
 	tupleJSON, err := json.Marshal(tuple)
 	if err != nil {
 		LogError(true, "NodeManager: Failed to marshal tuple for output file: %v", err)
 		return
 	}
 
-	// Write tuple JSON followed by newline
-	if _, err := file.WriteString(string(tupleJSON) + "\n"); err != nil {
-		LogError(true, "NodeManager: Failed to write tuple to output file %s: %v", outputFile, err)
-		return
-	}
+	// Build HyDFS output filename with "out" prefix, similar to WAL files.
+	// JobSpec.DestFile is treated as the logical HyDFS output name; we store
+	// results under "out-<DestFileBase>" in HyDFS.
+	destName := nm.currentJobSpec.DestFile
+	hydfsOutputFile := fmt.Sprintf("out-%s", filepath.Base(destName))
 
-	LogInfo(true, "NodeManager: Wrote tuple ID=%s to output file %s", tuple.ID, outputFile)
+	// Append JSON line to the shared output buffer. The background flush loop
+	// will periodically write this buffer to HyDFS using AppendOrCreateFromBuffer.
+	line := append(tupleJSON, '\n')
+
+	nm.outputBufferMu.Lock()
+	// Initialize outputHydfsFile on first write; thereafter ensure it stays
+	// consistent for this NodeManager instance.
+	if nm.outputHydfsFile == "" {
+		nm.outputHydfsFile = hydfsOutputFile
+	} else if nm.outputHydfsFile != hydfsOutputFile {
+		LogError(true, "NodeManager: Output HyDFS file changed from %s to %s; continuing to use original",
+			nm.outputHydfsFile, hydfsOutputFile)
+	}
+	nm.outputBuffer = append(nm.outputBuffer, line...)
+	nm.outputBufferMu.Unlock()
+
+	LogInfo(false, "NodeManager: Buffered tuple ID=%s for HyDFS output file %s", tuple.ID, hydfsOutputFile)
 }
 
 // GetAllTaskInfos returns all task infos on this node

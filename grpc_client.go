@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	pb "distributed_log_query/proto"
 
@@ -13,17 +14,42 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+// Global connection pool for HyDFS gRPC clients, keyed by gRPC address (host:port).
+// This lets us reuse a single connection per target instead of dialing/closing
+// on every CREATE/GET/APPEND, which is especially important on platforms like
+// Windows that have stricter limits on concurrent socket usage.
+var (
+	hydfsConnMu sync.Mutex
+	hydfsConns  = make(map[string]*grpc.ClientConn)
+)
+
+func getHyDFSConn(grpcAddr string) (*grpc.ClientConn, error) {
+	hydfsConnMu.Lock()
+	defer hydfsConnMu.Unlock()
+
+	if conn, ok := hydfsConns[grpcAddr]; ok {
+		return conn, nil
+	}
+
+	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to %s: %v", grpcAddr, err)
+	}
+
+	hydfsConns[grpcAddr] = conn
+	return conn, nil
+}
+
 // SendFileToNode sends a file to a target node via gRPC streaming
 func (s *Server) SendFileToNode(targetAddr string, data []byte, metadata FileMetadata) error {
 	// Convert UDP address to gRPC address
 	grpcAddr := convertToGRPCAddress(targetAddr)
 
-	// Connect to the target node
-	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Get (or create) a reusable gRPC connection to the target node.
+	conn, err := getHyDFSConn(grpcAddr)
 	if err != nil {
-		return fmt.Errorf("failed to connect to %s: %v", grpcAddr, err)
+		return err
 	}
-	defer conn.Close()
 
 	client := pb.NewHyDFSServiceClient(conn)
 	stream, err := client.FileTransfer(context.Background())
@@ -82,11 +108,10 @@ func (s *Server) SendFileToNode(targetAddr string, data []byte, metadata FileMet
 func (s *Server) ReceiveFileFromNode(targetAddr string, hyDFSfilename string, directory string, localPath string) error {
 	grpcAddr := convertToGRPCAddress(targetAddr)
 
-	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := getHyDFSConn(grpcAddr)
 	if err != nil {
-		return fmt.Errorf("failed to connect to %s: %v", grpcAddr, err)
+		return err
 	}
-	defer conn.Close()
 
 	client := pb.NewHyDFSServiceClient(conn)
 	stream, err := client.GetFile(context.Background(), &pb.FileRequest{Filename: hyDFSfilename})
@@ -135,12 +160,11 @@ func (s *Server) SendAppendToNode(targetAddr string, data []byte, appendInfo App
 	// Convert UDP address to gRPC address
 	grpcAddr := convertToGRPCAddress(targetAddr)
 
-	// Connect to the target node
-	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Get (or create) a reusable gRPC connection to the target node.
+	conn, err := getHyDFSConn(grpcAddr)
 	if err != nil {
-		return fmt.Errorf("failed to connect to %s: %v", grpcAddr, err)
+		return err
 	}
-	defer conn.Close()
 
 	client := pb.NewHyDFSServiceClient(conn)
 	stream, err := client.AppendTransfer(context.Background()) // use AppendTransfer

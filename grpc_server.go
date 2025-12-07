@@ -222,8 +222,9 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 	LogInfo(true, "RECEIVED APPEND: file=%s appendID=%s clientID=%s ts=%s (%d bytes)\n", filename, appendId, clientId, clientTimestamp, len(appendData))
 
 	// For most HyDFS files, we save each append as a unique chunk file (filename.appendid).
-	// For WAL files (identified by "wal-" prefix), we instead append directly to the base file
-	// so that all WAL data lives in a single file per task.
+	// For WAL files (identified by "wal-" prefix) and Rainstorm output files (identified
+	// by "out-" prefix), we instead append directly to the base file so that all data
+	// lives in a single file per logical stream.
 	hydfsDir := h.server.FileDirectory
 	if err := os.MkdirAll(hydfsDir, 0755); err != nil {
 		return stream.SendAndClose(&pb.UploadStatus{
@@ -232,8 +233,8 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 		})
 	}
 
-	if strings.HasPrefix(filename, "wal-") {
-		// Append directly to the main WAL file.
+	if strings.HasPrefix(filename, "wal-") || strings.HasPrefix(filename, "out-") {
+		// Append directly to the main WAL/output file.
 		filePath := filepath.Join(hydfsDir, filename)
 		f, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
 		if err != nil {
@@ -267,9 +268,9 @@ func (h *HyDFSServer) AppendTransfer(stream pb.HyDFSService_AppendTransferServer
 	}
 
 	// Store/insert append to metadata for regular files.
-	// For WAL files (wal- prefix), we keep the on-disk WAL as a single file and
-	// skip per-append metadata entries to avoid bloating HyDFS metadata.
-	if !strings.HasPrefix(filename, "wal-") {
+	// For WAL/output files (wal-/out- prefix), we keep the on-disk data as a single file
+	// and skip per-append metadata entries to avoid bloating HyDFS metadata.
+	if !strings.HasPrefix(filename, "wal-") && !strings.HasPrefix(filename, "out-") {
 		if err := h.server.Metadata.AppendToFile(filename, appendInfo); err != nil {
 			return stream.SendAndClose(&pb.UploadStatus{
 				Success: false,
