@@ -74,7 +74,7 @@ func (s *Server) SendFileToNode(targetAddr string, data []byte, metadata FileMet
 		return fmt.Errorf("upload failed: %s", status.GetMessage())
 	}
 
-	ConsolePrintf("File sent to %s | %s : %s\n", AddressToVMName[targetAddr], targetAddr, status.GetMessage())
+	LogInfo(true, "File sent to %s | %s : %s\n", AddressToVMName[targetAddr], targetAddr, status.GetMessage())
 	return nil
 }
 
