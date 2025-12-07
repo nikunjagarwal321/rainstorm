@@ -83,7 +83,7 @@ func (h *HyDFSServer) FileTransfer(stream grpc.ClientStreamingServer[pb.FileChun
 		})
 	}
 
-	ConsolePrintf("FILE RECEIVED: %s (%d bytes)\n", filename, len(fileData))
+	LogInfo(true, "FILE RECEIVED: %s (%d bytes)\n", filename, len(fileData))
 
 	return stream.SendAndClose(&pb.UploadStatus{
 		Success: true,
@@ -98,7 +98,7 @@ func (h *HyDFSServer) GetFile(req *pb.FileRequest, stream grpc.ServerStreamingSe
 	filename := req.GetFilename()
 	hydfsDir := h.server.FileDirectory
 
-	ConsolePrintf("RECEIVED GET REQUEST for: file=%s\n", filename)
+	LogInfo(true, "RECEIVED GET REQUEST for: file=%s\n", filename)
 
 	meta, ok := h.server.Metadata.GetFile(filename)
 	if !ok {
@@ -164,7 +164,7 @@ func (h *HyDFSServer) GetFile(req *pb.FileRequest, stream grpc.ServerStreamingSe
 			}
 		}
 	}
-	ConsolePrintf("Completed GET REQUEST for: file=%s\n", filename)
+	LogInfo(true, "Completed GET REQUEST for: file=%s\n", filename)
 
 	return nil
 }
@@ -309,7 +309,7 @@ func (h *HyDFSServer) saveFile(data []byte, metadata *FileMetadata) error {
 			h.server.Metadata.Files = make(map[string]FileMetadata)
 		}
 		h.server.Metadata.AddFile(*metadata)
-		ConsolePrintf("Stored metadata for file: %s\n", metadata.FileName)
+		LogInfo(true, "Stored metadata for file: %s\n", metadata.FileName)
 	}
 
 	return nil

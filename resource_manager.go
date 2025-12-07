@@ -177,7 +177,7 @@ func (l *Leader) scaleUpStage(stage int) error {
 	l.Assignments[newTask.TaskID] = nodeAddr
 	l.mu.Unlock()
 
-	LogInfo(true, "Leader: Autoscale adding task %s to stage %d on node %s (Address=%s)", newTask.TaskID, stage, nodeAddr, newTask.Address)
+	ConsolePrintf("Leader: Autoscale adding task %s to stage %d on node %s (Address=%s)\n", newTask.TaskID, stage, nodeAddr, newTask.Address)
 
 	// Start the task on the target node (no leader lock held).
 	if err := l.AddTaskToNode(newTask, nodeAddr); err != nil {
@@ -188,7 +188,6 @@ func (l *Leader) scaleUpStage(stage int) error {
 	if err := l.SendTopologyUpdate(); err != nil {
 		return fmt.Errorf("failed to send topology update after scaling up: %w", err)
 	}
-
 	return nil
 }
 
@@ -245,7 +244,7 @@ func (l *Leader) scaleDownStage(stage int) error {
 		return fmt.Errorf("no assignment found for task %s", taskID)
 	}
 
-	LogInfo(true, "Leader: Autoscale removing task %s from stage %d on node %s (keep task %s)", taskID, stage, nodeAddr, keepTaskID)
+	ConsolePrintf("Leader: Autoscale removing task %s from stage %d on node %s (keep task %s)\n", taskID, stage, nodeAddr, keepTaskID)
 
 	// Remove references from previous and next stages.
 	for _, t := range l.Topology.Tasks {
@@ -288,7 +287,6 @@ func (l *Leader) scaleDownStage(stage int) error {
 	if err := l.SendTopologyUpdate(); err != nil {
 		return fmt.Errorf("failed to send topology update after scaling down: %w", err)
 	}
-
 	return nil
 }
 

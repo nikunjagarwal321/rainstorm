@@ -680,7 +680,7 @@ func (l *Leader) PrintTopology() {
 
 	if topology == nil {
 		ConsolePrintln("╔════════════════════════════════════╗")
-		ConsolePrintln("║     No Topology Available         ║")
+		ConsolePrintln("║     No Topology Available          ║")
 		ConsolePrintln("╚════════════════════════════════════╝")
 		return
 	}
@@ -707,20 +707,19 @@ func (l *Leader) PrintTopology() {
 
 	// Print header
 	ConsolePrintln()
-	ConsolePrintln("╔════════════════════════════════════════════════════════════════════════════╗")
-	ConsolePrintf("║  Topology: %-65s ║\n", topology.JobID)
-	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
-	ConsolePrintf("║  Total Stages: %-3d  |  Total Tasks: %-3d                                  ║\n", len(stages), len(topology.Tasks))
-	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+	ConsolePrintln("╔════════════════════════════════════════════════════════════════════════════")
+	ConsolePrintf("║  Topology: %-65s \n", topology.JobID)
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════")
+	ConsolePrintf("║  Total Stages: %-3d  |  Total Tasks: %-3d                                  \n", len(stages), len(topology.Tasks))
+	ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════")
 
 	// Print each stage
 	for _, stage := range stages {
 		tasks := stageTasks[stage]
-		ConsolePrintf("║                                                                                ║\n")
-		ConsolePrintf("║  Stage %-3d (%d task(s))                                                          ║\n", stage, len(tasks))
-		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
-		ConsolePrintln("║  Task ID                                    │  VM ID (Node Address)         ║")
-		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+		ConsolePrintf("║  Stage %-3d (%d task(s))                                                          \n", stage, len(tasks))
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════")
+		ConsolePrintln("║  Task ID                                    │  VM ID (Node Address)         ")
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════")
 
 		// Print each task in this stage
 		for _, task := range tasks {
@@ -733,12 +732,12 @@ func (l *Leader) PrintTopology() {
 					vmID = "N/A"
 				}
 			}
-			ConsolePrintf("║  %-42s │  %-29s ║\n", task.TaskID, vmID)
+			ConsolePrintf("║  %-42s │  %-29s \n", task.TaskID, vmID)
 		}
-		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════╣")
+		ConsolePrintln("╠════════════════════════════════════════════════════════════════════════════")
 	}
 
-	ConsolePrintln("╚════════════════════════════════════════════════════════════════════════════╝")
+	ConsolePrintln("╚════════════════════════════════════════════════════════════════════════════")
 	ConsolePrintln()
 }
 
