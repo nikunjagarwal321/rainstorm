@@ -19,9 +19,44 @@ func (s *Server) startCLI(cmdChan chan<- string) {
 	}
 }
 
+// splitCommandLine splits a command string into arguments, treating substrings
+// wrapped in double quotes as a single argument. Quotes are stripped.
+// Example: `RainStorm 2 1 "./filter::ERROR with space" ./aggregate`
+// becomes: ["RainStorm", "2", "1", "./filter::ERROR with space", "./aggregate"].
+func splitCommandLine(cmd string) []string {
+	var args []string
+	var current []rune
+	inQuotes := false
+
+	for _, r := range cmd {
+		switch r {
+		case '"':
+			// Toggle quote state, but don't include the quote itself.
+			inQuotes = !inQuotes
+		case ' ', '\t':
+			if inQuotes {
+				current = append(current, r)
+			} else if len(current) > 0 {
+				args = append(args, string(current))
+				current = current[:0]
+			}
+		default:
+			current = append(current, r)
+		}
+	}
+
+	if len(current) > 0 {
+		args = append(args, string(current))
+	}
+
+	return args
+}
+
 func (s *Server) handleCommand(cmd string) {
-	// Split command into parts at the beginning
-	parts := strings.Fields(strings.TrimSpace(cmd))
+	// Split command into parts at the beginning.
+	// Use a custom splitter that supports double-quoted arguments
+	// so stage operation args can contain spaces.
+	parts := splitCommandLine(strings.TrimSpace(cmd))
 	if len(parts) == 0 {
 		return
 	}
