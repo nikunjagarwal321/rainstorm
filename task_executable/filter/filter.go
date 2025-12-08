@@ -82,7 +82,7 @@ func main() {
 			// If a column index is provided, use the Nth CSV cell from Value
 			// as both Key and Value.
 			if colIndex > 0 {
-				if cell, ok := nthCSVCell(tuple.Value, colIndex); ok && cell != "" {
+				if cell, ok := nthCSVCell(tuple.Value, colIndex); ok {
 					tuple.Key = cell
 					tuple.Value = cell
 				} else {
