@@ -67,9 +67,8 @@ type NodeManager struct {
 	// periodically to HyDFS via AppendOrCreateFromBuffer. Protected by
 	// outputBufferMu for safe concurrent access from task goroutines and the
 	// background flush loop.
-	outputBuffer    []byte
-	outputHydfsFile string
-	outputBufferMu  sync.Mutex
+	outputBuffer   []byte
+	outputBufferMu sync.Mutex
 }
 
 // incrementTaskMetrics safely increments per-task counters (by 1) based on boolean flags, lazily creating TaskMetrics if needed.
@@ -113,15 +112,14 @@ func NewNodeManager(nodeAddr string, server *Server) *NodeManager {
 	}
 
 	nm := &NodeManager{
-		NodeID:          calculatedNodeID,
-		TaskInfos:       make(map[string]*TaskInfo),
-		TaskStatus:      make(map[string]TaskStatus),
-		Metrics:         make(map[string]*TaskMetrics),
-		WALFiles:        make(map[string]*os.File),
-		server:          server,
-		metricsHistory:  make(map[string]metricsHistory),
-		outputBuffer:    make([]byte, 0),
-		outputHydfsFile: "",
+		NodeID:         calculatedNodeID,
+		TaskInfos:      make(map[string]*TaskInfo),
+		TaskStatus:     make(map[string]TaskStatus),
+		Metrics:        make(map[string]*TaskMetrics),
+		WALFiles:       make(map[string]*os.File),
+		server:         server,
+		metricsHistory: make(map[string]metricsHistory),
+		outputBuffer:   make([]byte, 0),
 	}
 	// Start monitor goroutine
 	go nm.startMonitor()
@@ -355,26 +353,34 @@ func (nm *NodeManager) startOutputFlushLoop() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		// If server is not initialized yet, skip this cycle.
+		// If server or job spec is not initialized yet, skip this cycle.
 		if nm.server == nil {
 			continue
 		}
 
-		nm.outputBufferMu.Lock()
-		if len(nm.outputBuffer) == 0 || nm.outputHydfsFile == "" {
-			nm.outputBufferMu.Unlock()
+		nm.mu.RLock()
+		job := nm.currentJobSpec
+		nm.mu.RUnlock()
+		if job == nil || job.DestFile == "" {
 			continue
 		}
 
-		// Snapshot buffer and target filename, then clear buffer so writers can
-		// continue without waiting on the HyDFS append.
+		// Snapshot buffer under lock.
+		nm.outputBufferMu.Lock()
+		if len(nm.outputBuffer) == 0 {
+			nm.outputBufferMu.Unlock()
+			continue
+		}
 		bufCopy := append([]byte(nil), nm.outputBuffer...)
-		targetFile := nm.outputHydfsFile
 		nm.outputBuffer = nm.outputBuffer[:0]
 		nm.outputBufferMu.Unlock()
 
+		// Compute current HyDFS output filename based on the active job spec.
+		destName := job.DestFile
+		hydfsOutputFile := fmt.Sprintf("out-%s", filepath.Base(destName))
+
 		// Perform the actual HyDFS append outside the lock.
-		nm.server.AppendOrCreateFromBuffer(targetFile, bufCopy)
+		nm.server.AppendOrCreateFromBuffer(hydfsOutputFile, bufCopy)
 	}
 }
 
@@ -899,29 +905,15 @@ func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
 		return
 	}
 
-	// Build HyDFS output filename with "out" prefix, similar to WAL files.
-	// JobSpec.DestFile is treated as the logical HyDFS output name; we store
-	// results under "out-<DestFileBase>" in HyDFS.
-	destName := nm.currentJobSpec.DestFile
-	hydfsOutputFile := fmt.Sprintf("out-%s", filepath.Base(destName))
-
 	// Append JSON line to the shared output buffer. The background flush loop
 	// will periodically write this buffer to HyDFS using AppendOrCreateFromBuffer.
 	line := append(tupleJSON, '\n')
 
 	nm.outputBufferMu.Lock()
-	// Initialize outputHydfsFile on first write; thereafter ensure it stays
-	// consistent for this NodeManager instance.
-	if nm.outputHydfsFile == "" {
-		nm.outputHydfsFile = hydfsOutputFile
-	} else if nm.outputHydfsFile != hydfsOutputFile {
-		LogError(true, "NodeManager: Output HyDFS file changed from %s to %s; continuing to use original",
-			nm.outputHydfsFile, hydfsOutputFile)
-	}
 	nm.outputBuffer = append(nm.outputBuffer, line...)
 	nm.outputBufferMu.Unlock()
 
-	LogInfo(false, "NodeManager: Buffered tuple ID=%s for HyDFS output file %s", tuple.ID, hydfsOutputFile)
+	LogInfo(false, "NodeManager: Buffered tuple ID=%s for HyDFS output (DestFile=%s)", tuple.ID, nm.currentJobSpec.DestFile)
 }
 
 // GetAllTaskInfos returns all task infos on this node
