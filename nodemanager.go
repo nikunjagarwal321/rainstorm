@@ -898,8 +898,12 @@ func (nm *NodeManager) writeTupleToOutputFile(tuple *Tuple) {
 		return
 	}
 
-	// Marshal tuple as JSON line (one tuple per line)
-	tupleJSON, err := json.Marshal(tuple)
+	// Marshal only the tuple ID, Key, and Value as a JSON line
+	out := map[string]string{
+		"Key":   tuple.Key,
+		"Value": tuple.Value,
+	}
+	tupleJSON, err := json.Marshal(out)
 	if err != nil {
 		LogError(true, "NodeManager: Failed to marshal tuple for output file: %v", err)
 		return
