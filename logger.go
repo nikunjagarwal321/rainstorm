@@ -27,8 +27,8 @@ func InitializeLogger(nodeName string) error {
 	// Create single log file for this node
 	logFile := filepath.Join(logDir, fmt.Sprintf("%s.log", nodeName))
 
-	// Open log file
-	logF, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	// Open log file and truncate on each server start so logs start fresh
+	logF, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %v", err)
 	}

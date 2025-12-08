@@ -71,8 +71,9 @@ func NewServer(addr, introducerAddr string, isIntroducer bool) *Server {
 	// Get VM name from reverse map for FileDirectory
 	vmName := AddressToVMName[addr]
 
-	// Cleanup own directory during startup
+	// Cleanup own directories during startup
 	if vmName != "" {
+		// HyDFS directory
 		nodeDir := filepath.Join("hydfs", vmName)
 		if err := os.RemoveAll(nodeDir); err != nil {
 			if !os.IsNotExist(err) {
@@ -80,6 +81,16 @@ func NewServer(addr, introducerAddr string, isIntroducer bool) *Server {
 			}
 		} else {
 			LogInfo(true, "[NewServer] Cleaned up own directory %s\n", nodeDir)
+		}
+
+		// Local directory used for downloads/WAL (e.g., ./localdirectory/vmX)
+		localDir := filepath.Join("localdirectory", vmName)
+		if err := os.RemoveAll(localDir); err != nil {
+			if !os.IsNotExist(err) {
+				ConsolePrintf("[NewServer] Failed to cleanup local directory %s: %v\n", localDir, err)
+			}
+		} else {
+			LogInfo(true, "[NewServer] Cleaned up local directory %s\n", localDir)
 		}
 	}
 
