@@ -36,7 +36,9 @@ func nthCSVCell(line string, n int) (cell string, ok bool) {
 	if err != nil || len(record) < n {
 		return "", false
 	}
-	return strings.TrimSpace(record[n-1]), true
+	// Return the cell as-is (including any spaces) so callers can
+	// decide how to handle whitespace.
+	return record[n-1], true
 }
 
 func main() {
