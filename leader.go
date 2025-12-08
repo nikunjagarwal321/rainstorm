@@ -112,6 +112,10 @@ func NewLeader(server *Server) *Leader {
 
 // SubmitJob handles job submission
 func (l *Leader) SubmitJob(job *JobSpec) error {
+	// If there is an existing job running, proactively kill all of its tasks
+	// before starting a new one to ensure a clean slate.
+	l.killExistingJobTasks()
+
 	l.mu.Lock()
 	l.JobSpec = job
 	l.mu.Unlock()
@@ -158,6 +162,37 @@ func (l *Leader) SubmitJob(job *JobSpec) error {
 
 	LogInfo(true, "Leader: Job submission completed successfully")
 	return nil
+}
+
+// killExistingJobTasks sends KillTask RPCs for all tasks in the current
+// topology/assignment map, if any. Failures are logged but do not prevent
+// subsequent job submission.
+func (l *Leader) killExistingJobTasks() {
+	l.mu.RLock()
+	topology := l.Topology
+	assignments := l.Assignments
+	l.mu.RUnlock()
+
+	if topology == nil || len(assignments) == 0 {
+		return
+	}
+
+	ConsolePrintf("Cleaning up %d task(s) from previous RainStorm job %s before starting a new job\n",
+		len(assignments), topology.JobID)
+
+	for taskID, nodeAddr := range assignments {
+		resp, err := CallKillTask(nodeAddr, taskID, l.server)
+		if err != nil {
+			LogError(true, "Leader: Failed to kill existing task %s on node %s: %v", taskID, nodeAddr, err)
+			continue
+		}
+		if !resp.Success {
+			LogError(true, "Leader: KillTask for existing task %s on node %s failed: %s", taskID, nodeAddr, resp.Message)
+			continue
+		}
+		LogInfo(true, "Leader: Killed existing task %s on node %s before starting new job", taskID, nodeAddr)
+	}
+	LogInfo(true, "Leader: Killed %d existing tasks before starting new job", len(assignments))
 }
 
 // CreateTopology creates a topology from job specification using server members
